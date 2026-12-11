@@ -1192,7 +1192,7 @@ const ARRAY_CORPUS: &[Entry] = &[
     Entry {
         name: "anymore",
         synopsis: "array anymore arrayName searchId",
-        summary: "Whether a search opened by `array startsearch` has elements left to hand out — 1 or 0. The four search-token subcommands need a cursor held across commands and keyed by the token `startsearch` returned, which is state this frontend does not keep, so all four are refused together.",
+        summary: "Whether a search opened by `array startsearch` has elements left to hand out — 1 or 0. A search walks the names in the order `array names` gives them, and creating or unsetting an element of the array ends every search of it, as `DeleteSearches` does in tclsh; overwriting an element does not.",
     },
     Entry {
         name: "default",
@@ -1202,7 +1202,7 @@ const ARRAY_CORPUS: &[Entry] = &[
     Entry {
         name: "donesearch",
         synopsis: "array donesearch arrayName searchId",
-        summary: "Close a search and release its token, returning the empty string. Refused with the rest of the search-token family.",
+        summary: "Close a search and release its token, returning the empty string. An unknown token is `ParseSearchId`'s error, which depends on how the token is spelt.",
     },
     Entry {
         name: "exists",
@@ -1227,7 +1227,7 @@ const ARRAY_CORPUS: &[Entry] = &[
     Entry {
         name: "nextelement",
         synopsis: "array nextelement arrayName searchId",
-        summary: "The next element name a search has to give, or the empty string when it is exhausted. Refused with the rest of the search-token family.",
+        summary: "The next element name a search has to give, or the empty string when it is exhausted.",
     },
     Entry {
         name: "set",
@@ -1242,7 +1242,7 @@ const ARRAY_CORPUS: &[Entry] = &[
     Entry {
         name: "startsearch",
         synopsis: "array startsearch arrayName",
-        summary: "Open a traversal of the array and return a token naming it, such as `s-1-a`. The token identifies a cursor the interpreter holds until `array donesearch`, which is the state this frontend does not have.",
+        summary: "Open a traversal of the array and return a token naming it, such as `s-1-a`. The number is one more than that of the newest search still open on the array, or 1 when none is; the cursor is held until `array donesearch` or until an element of the array is created or unset.",
     },
     Entry {
         name: "statistics",

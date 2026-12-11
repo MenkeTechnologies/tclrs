@@ -934,13 +934,18 @@ impl Compiler {
             ("startsearch", 0) => {
                 self.push_str(&name);
                 self.emit(Op::LoadInt(slot), 1);
-                self.emit(Op::Extended(ext::ARR_SEARCH, 1), -1);
+                self.emit(Op::Extended(ext::ARR_SEARCH, SEARCH_START), -1);
             }
             ("anymore" | "nextelement" | "donesearch", 1) => {
+                let op = match sub {
+                    "anymore" => SEARCH_ANYMORE,
+                    "nextelement" => SEARCH_NEXT,
+                    _ => SEARCH_DONE,
+                };
                 self.push_str(&name);
                 self.word(&rest[0])?;
                 self.emit(Op::LoadInt(slot), 1);
-                self.emit(Op::Extended(ext::ARR_SEARCH, 0), -2);
+                self.emit(Op::Extended(ext::ARR_SEARCH, op), -2);
             }
             ("unset", 0..=1) => {
                 self.pattern_args(rest, "-glob")?;
@@ -2511,9 +2516,11 @@ pub(crate) fn extension(vm: &mut VM, id: u16, arg: u8) -> Result<(), String> {
         }
         ext::ARR_SEARCH => {
             let place = place_of(vm);
-            let id = (arg == 0).then(|| pop_str(vm));
+            let id = (arg != SEARCH_START).then(|| pop_str(vm));
             let name = pop_str(vm);
-            array_search(vm, place, &name, id.as_deref())
+            let result = array_search(vm, place, &name, arg, id.as_deref())?;
+            vm.push(result);
+            Ok(())
         }
         ext::ARR_SIZE => {
             let place = place_of(vm);
@@ -3039,21 +3046,159 @@ fn push_str(vm: &mut VM, text: String) {
 /// compiler's first pass so the second can guard their scalar uses.
 pub(crate) type ArrayNames = HashSet<String>;
 
-/// `array startsearch`, and `array anymore`, `nextelement` and `donesearch`
-/// with no search active (`ArrayStartSearchCmd` and the others in
-/// `generic/tclVar.c`). A name that is not an array is `NotArrayError`. A
-/// search cannot be started, so `startsearch` on an array is refused and the
-/// other three meet `ParseSearchId` with an empty search list, whose error
-/// depends only on how the identifier is spelt.
-fn array_search(vm: &mut VM, place: Place, name: &str, id: Option<&str>) -> Result<(), String> {
-    if !matches!(peek(vm, place), Some(Value::Hash(_))) {
-        return Err(format!("\"{name}\" isn't an array"));
-    }
-    let Some(handle) = id else {
-        return Err("array startsearch is not supported yet".to_string());
+/// `array startsearch` (`ArrayStartSearchCmd`).
+pub(crate) const SEARCH_START: u8 = 1;
+/// `array anymore` (`ArrayAnyMoreCmd`).
+pub(crate) const SEARCH_ANYMORE: u8 = 2;
+/// `array nextelement` (`ArrayNextElementCmd`).
+pub(crate) const SEARCH_NEXT: u8 = 3;
+/// `array donesearch` (`ArrayDoneSearchCmd`).
+pub(crate) const SEARCH_DONE: u8 = 4;
+
+/// Which variable a search belongs to — tclsh keys `iPtr->varSearches` by the
+/// `Var *`. A global is named, so the same array reached from another chunk is
+/// the same variable; a frame slot is its frame's depth and the slot in it; a
+/// link is followed to its home.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+enum SearchVar {
+    Global(String),
+    Slot { frame: u16, slot: u16 },
+}
+
+/// One `ArraySearch`: its id, its identifier and the element names still to be
+/// handed out. `keys` is the array's key set when the search began, in the
+/// order `array names` lists them, and `next` is the position in it.
+struct ArraySearch {
+    id: u64,
+    handle: String,
+    keys: Vec<String>,
+    next: usize,
+}
+
+thread_local! {
+    /// The active searches of each array, newest first — the list
+    /// `ArrayPopulateSearch` pushes onto in `generic/tclVar.c`.
+    static SEARCHES: std::cell::RefCell<HashMap<SearchVar, Vec<ArraySearch>>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+fn search_var(vm: &VM, place: Place) -> Option<SearchVar> {
+    use crate::cmd_scope::Home;
+    let global = |idx: u16| {
+        vm.chunk
+            .names
+            .get(usize::from(idx))
+            .cloned()
+            .map(SearchVar::Global)
     };
-    // `s-<decimal>-<name>`, read as `strtoul` reads the number: optional
-    // leading white space and sign, then at least one digit.
+    match place {
+        Place::Global(idx) => global(idx),
+        Place::Slot(slot) => Some(SearchVar::Slot {
+            frame: u16::try_from(vm.frames.len().checked_sub(1)?).ok()?,
+            slot,
+        }),
+        Place::Link(slot) => match crate::cmd_scope::link_at(vm, slot)?.home {
+            Home::Global(idx) => global(idx),
+            Home::Slot { frame, slot } => Some(SearchVar::Slot { frame, slot }),
+        },
+    }
+}
+
+fn sorted_keys(map: &HashMap<String, Value>) -> Vec<String> {
+    let mut keys: Vec<String> = map.keys().cloned().collect();
+    keys.sort();
+    keys
+}
+
+/// The `array` enumeration subcommands: `ArrayStartSearchCmd`,
+/// `ArrayAnyMoreCmd`, `ArrayNextElementCmd` and `ArrayDoneSearchCmd` in
+/// `generic/tclVar.c`, with `ParseSearchId` for finding a search by its
+/// identifier.
+///
+/// tclsh deletes every search of an array when an element is created in it or
+/// unset from it (`DeleteSearches`, reached from `TclLookupArrayElement` and
+/// `UnsetVarStructure`). The element writes here do not each report back, so
+/// the deletion is observed instead: a search records the array's key set, and
+/// once the array no longer has exactly that set its searches are dropped
+/// before any of them is consulted — overwriting an existing element keeps them,
+/// as in tclsh. With the key set fixed, an element a search has still to reach
+/// is always defined, so the `TclIsVarUndefined` skips have nothing to skip.
+fn array_search(
+    vm: &mut VM,
+    place: Place,
+    name: &str,
+    op: u8,
+    id: Option<&str>,
+) -> Result<Value, String> {
+    let Some(Value::Hash(map)) = peek(vm, place) else {
+        return Err(format!("\"{name}\" isn't an array"));
+    };
+    let keys = sorted_keys(map);
+    let var = search_var(vm, place).unwrap_or_else(|| SearchVar::Global(name.to_string()));
+    SEARCHES.with(|all| {
+        let mut all = all.borrow_mut();
+        let stale = all
+            .get(&var)
+            .and_then(|list| list.first())
+            .is_some_and(|s| s.keys != keys);
+        if stale {
+            all.remove(&var);
+        }
+        let Some(handle) = id else {
+            // `ArrayPopulateSearch`: one more than the newest active search's
+            // id, or 1 when there is none.
+            let list = all.entry(var.clone()).or_default();
+            let id = list.first().map_or(1, |s| s.id + 1);
+            let handle = format!("s-{id}-{name}");
+            list.insert(
+                0,
+                ArraySearch {
+                    id,
+                    handle: handle.clone(),
+                    keys,
+                    next: 0,
+                },
+            );
+            return Ok(Value::Str(Arc::new(handle)));
+        };
+        let found = all.get_mut(&var).and_then(|list| {
+            list.iter()
+                .position(|s| s.handle == handle)
+                .map(|i| (list, i))
+        });
+        let Some((list, at)) = found else {
+            return Err(search_not_found(handle, name));
+        };
+        Ok(match op {
+            SEARCH_ANYMORE => {
+                let search = &list[at];
+                Value::Int(i64::from(search.next < search.keys.len()))
+            }
+            SEARCH_NEXT => {
+                let search = &mut list[at];
+                match search.keys.get(search.next).cloned() {
+                    Some(key) => {
+                        search.next += 1;
+                        Value::Str(Arc::new(key))
+                    }
+                    None => Value::Str(Arc::new(String::new())),
+                }
+            }
+            _ => {
+                list.remove(at);
+                if list.is_empty() {
+                    all.remove(&var);
+                }
+                Value::Str(Arc::new(String::new()))
+            }
+        })
+    })
+}
+
+/// `ParseSearchId`'s refusal when no active search has the identifier: which
+/// message depends only on how it is spelt — `s-<decimal>-<name>`, the number
+/// read as `strtoul` reads it.
+fn search_not_found(handle: &str, name: &str) -> String {
     let well_formed = handle.strip_prefix("s-").and_then(|rest| {
         let body = rest.trim_start_matches([' ', '\t', '\n', '\r', '\u{b}', '\u{c}']);
         let body = body.strip_prefix(['+', '-']).unwrap_or(body);
@@ -3062,13 +3207,13 @@ fn array_search(vm: &mut VM, place: Place, name: &str, id: Option<&str>) -> Resu
             .then(|| &body[digits..])
             .and_then(|tail| tail.strip_prefix('-'))
     });
-    Err(match well_formed {
+    match well_formed {
         None => format!("illegal search identifier \"{handle}\""),
         Some(var) if var != name => {
             format!("search identifier \"{handle}\" isn't for variable \"{name}\"")
         }
         Some(_) => format!("couldn't find search \"{handle}\""),
-    })
+    }
 }
 
 #[cfg(test)]

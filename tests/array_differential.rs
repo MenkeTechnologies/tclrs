@@ -101,6 +101,12 @@ const FIXED: &[&str] = &[
     "puts [list [catch {array a} m] $m]\nputs [list [catch {array anymore nosuch b} m] $m]\nset s 44\nputs [list [catch {array nextelement s b} m] $m]",
     "set a(1) 1\nforeach id {x s-1-b s-1-a s--a {s- 7-a} s-+7-a} {puts [list [catch {array donesearch a $id} m] $m]}\ncatch {array anymore a x} m o\nputs [dict get $o -errorcode]",
     "proc foo {} {set a 44; upvar 0 a x; list [catch {array anymore x b} msg] $msg}\nputs [foo]\nputs [list [catch {array startsearch} m] $m]\nputs [list [catch {array startsearch nosuch} m] $m]",
+    // Active searches: ids count up from the newest active one, a created or
+    // unset element ends every search of the array while overwriting one does
+    // not, and a search is reached through `upvar` and `global` as the same
+    // variable. One element per array, since the walk order is unspecified.
+    "array set a {x 1}\nset s1 [array startsearch a]\nset s2 [array startsearch a]\nputs \"$s1 $s2\"\narray donesearch a $s1\nputs [array startsearch a]\nputs [list [array anymore a $s2] [array nextelement a $s2] [array anymore a $s2] [array nextelement a $s2]]\nset a(x) 5\nputs [array anymore a $s2]\nset a(z) 3\nputs [list [catch {array nextelement a $s2} m] $m]\nputs [array startsearch a]",
+    "proc p {} {array set b {q 1}; set s [array startsearch b]; list $s [array anymore b $s] [array nextelement b $s] [array nextelement b $s] [array donesearch b $s]}\nputs [p]\narray set a {k 1}\nset s [array startsearch a]\nproc r {} {global a; array nextelement a s-1-a}\nputs [r]\nproc q {} {upvar a aa; list [catch {array anymore aa s-1-aa} m] $m}\nputs [q]\nunset a(k)\nputs [list [catch {array anymore a $s} m] $m]",
     // `Tcl_UnsetObjCmd` takes one `-nocomplain` and then one `--`, and only
     // when the first word begins with a dash.
     "set -nocomplain abc\nset var abc\nputs [list [catch {unset -nocomplain bogus var bogus}] [info exists var] [catch {unset -nocomplain -nocomplain}] [info exists -nocomplain]]",
@@ -687,10 +693,8 @@ fn unimplemented_subcommands_are_refused() {
     for (src, expected) in [
         // Refused on an array; a name that is not one is tclsh's own error,
         // compared in `FIXED`.
-        (
-            "set a(1) 1\narray startsearch a",
-            "array startsearch is not supported yet",
-        ),
+        // `array startsearch` landed; the searches it starts are compared
+        // against tclsh in `FIXED`.
         // `array names -regexp` landed; what it answers is compared against
         // tclsh in `FIXED`, and a pattern that will not compile is in the
         // error corpus.

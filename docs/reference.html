@@ -1044,7 +1044,7 @@
           <h3><a class="doc-anchor" href="#doc-array-anymore">#</a> <code>array anymore</code></h3>
           <pre><code class="lang-tcl">array anymore arrayName searchId
 </code></pre>
-          <p>Whether a search opened by <code>array startsearch</code> has elements left to hand out — 1 or 0. The four search-token subcommands need a cursor held across commands and keyed by the token <code>startsearch</code> returned, which is state this frontend does not keep, so all four are refused together.</p>
+          <p>Whether a search opened by <code>array startsearch</code> has elements left to hand out — 1 or 0. A search walks the names in the order <code>array names</code> gives them, and creating or unsetting an element of the array ends every search of it, as <code>DeleteSearches</code> does in tclsh; overwriting an element does not.</p>
         </article>
         <article class="doc-entry" id="doc-array-default">
           <h3><a class="doc-anchor" href="#doc-array-default">#</a> <code>array default</code></h3>
@@ -1057,7 +1057,7 @@
           <h3><a class="doc-anchor" href="#doc-array-donesearch">#</a> <code>array donesearch</code></h3>
           <pre><code class="lang-tcl">array donesearch arrayName searchId
 </code></pre>
-          <p>Close a search and release its token, returning the empty string. Refused with the rest of the search-token family.</p>
+          <p>Close a search and release its token, returning the empty string. An unknown token is <code>ParseSearchId</code>'s error, which depends on how the token is spelt.</p>
         </article>
         <article class="doc-entry" id="doc-array-exists">
           <h3><a class="doc-anchor" href="#doc-array-exists">#</a> <code>array exists</code></h3>
@@ -1087,7 +1087,7 @@
           <h3><a class="doc-anchor" href="#doc-array-nextelement">#</a> <code>array nextelement</code></h3>
           <pre><code class="lang-tcl">array nextelement arrayName searchId
 </code></pre>
-          <p>The next element name a search has to give, or the empty string when it is exhausted. Refused with the rest of the search-token family.</p>
+          <p>The next element name a search has to give, or the empty string when it is exhausted.</p>
         </article>
         <article class="doc-entry" id="doc-array-set">
           <h3><a class="doc-anchor" href="#doc-array-set">#</a> <code>array set</code></h3>
@@ -1105,7 +1105,7 @@
           <h3><a class="doc-anchor" href="#doc-array-startsearch">#</a> <code>array startsearch</code></h3>
           <pre><code class="lang-tcl">array startsearch arrayName
 </code></pre>
-          <p>Open a traversal of the array and return a token naming it, such as <code>s-1-a</code>. The token identifies a cursor the interpreter holds until <code>array donesearch</code>, which is the state this frontend does not have.</p>
+          <p>Open a traversal of the array and return a token naming it, such as <code>s-1-a</code>. The number is one more than that of the newest search still open on the array, or 1 when none is; the cursor is held until <code>array donesearch</code> or until an element of the array is created or unset.</p>
         </article>
         <article class="doc-entry" id="doc-array-statistics">
           <h3><a class="doc-anchor" href="#doc-array-statistics">#</a> <code>array statistics</code></h3>

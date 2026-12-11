@@ -634,11 +634,11 @@ pub mod ext {
     /// longer exists drops the whole write-back (`:3875-3877`), and so does a
     /// path that no longer leads anywhere (`:3912-3917`).
     pub const DICT_WITH_END: u16 = ASSOC_BASE + 33;
-    /// `[name, searchId, place]` → an error: `array anymore`, `nextelement`
-    /// and `donesearch` against an array with no search active, which is every
-    /// array here since `array startsearch` is refused. The inline operand is 1
-    /// for `[name, place]`, `array startsearch` itself. See
-    /// [`crate::assoc`]'s `array_search`.
+    /// The array enumeration subcommands. The inline operand selects one:
+    /// `SEARCH_START` takes `[name, place]` and pushes the new search's
+    /// identifier; `SEARCH_ANYMORE`, `SEARCH_NEXT` and `SEARCH_DONE` take
+    /// `[name, searchId, place]` and push `0`/`1`, the next element name, or
+    /// the empty string. See [`crate::assoc`]'s `array_search`.
     pub const ARR_SEARCH: u16 = ASSOC_BASE + 34;
     /// `[name, place]` → the array's pairs as a dictionary string, for
     /// `array for`; `"name" isn't an array` when the variable is not one.
