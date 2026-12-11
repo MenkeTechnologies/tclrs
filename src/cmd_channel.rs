@@ -1654,11 +1654,10 @@ fn compile_gets(c: &mut Compiler, args: &[Word]) -> Result<(), CompileError> {
     let operands = match var {
         None => 1,
         Some(word) => {
-            // The name too, for the refusal an array earns.
-            let name = c.var_name_of(word)?;
-            c.push_str(&name);
-            let encoded = c.place_operand(&name);
-            c.emit(Op::LoadInt(encoded), 1);
+            // The name too, for the refusal an array earns; an element is
+            // the pair `[array, index]` at its array's place.
+            let target = c.target_of(word)?;
+            c.push_result_var(&target)?;
             3
         }
     };
@@ -1713,7 +1712,9 @@ pub(crate) fn run(vm: &mut VM, id: u16, arg: u8, sink: &Output) -> Result<(), St
                 None => Value::Str(Arc::new(line.unwrap_or_default())),
                 Some(place) => {
                     let value = line.clone().unwrap_or_default();
-                    assign(vm, &text(1), place, &value)?;
+                    let place = result_place(place)?;
+                    let value = Value::Str(Arc::new(value));
+                    crate::runtime::set_named(vm, &operands[1], place, value)?;
                     Value::Int(match line {
                         Some(l) => l.chars().count() as i64,
                         None => -1,
@@ -1774,12 +1775,18 @@ fn empty() -> Value {
 /// [`crate::regexp`]'s match variables are stored: an array refuses, in
 /// `Tcl_ObjSetVar2`'s words, naming `name`.
 pub(crate) fn assign(vm: &mut VM, name: &str, encoded: &Value, value: &str) -> Result<(), String> {
+    let place = result_place(encoded)?;
+    crate::runtime::set_scalar(vm, place, name, Value::Str(Arc::new(value.to_string())))
+}
+
+/// The place a result-variable operand encodes: the index shifted up by one,
+/// with the frame-slot bit at the bottom.
+fn result_place(encoded: &Value) -> Result<crate::compiler::Place, String> {
     let raw = match encoded {
         Value::Int(v) => *v,
         other => return Err(format!("gets: not a variable place: {other:?}")),
     };
-    let place = place_at(&Value::Int(raw >> 1), raw & 1 == 1)?;
-    crate::runtime::set_scalar(vm, place, name, Value::Str(Arc::new(value.to_string())))
+    place_at(&Value::Int(raw >> 1), raw & 1 == 1)
 }
 
 /// A channel that must be readable, in `Tcl_ReadChars`'s wording for one that

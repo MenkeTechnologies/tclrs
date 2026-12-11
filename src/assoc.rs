@@ -746,24 +746,45 @@ impl Compiler {
     /// arrives as text, and `a(i)` is an element there exactly as it is anywhere
     /// else a variable name is written.
     pub(crate) fn store_named(&mut self, text: &str) -> Result<(), CompileError> {
+        let target = target_of(&Word {
+            parts: vec![Part::Lit(text.to_string())],
+            ..Word::default()
+        })
+        .unwrap_or_else(|| Target::Scalar(text.to_string()));
+        self.store_target(&target)
+    }
+
+    /// Push the value of whatever `text` names — a scalar or an array element,
+    /// read the way `$text` would be.
+    pub(crate) fn load_named(&mut self, text: &str) -> Result<(), CompileError> {
         match target_of(&Word {
             parts: vec![Part::Lit(text.to_string())],
             ..Word::default()
         }) {
-            Some(Target::Elem { name, index }) => {
-                self.elem_store(&name, &index)?;
-                self.emit(Op::Pop, -1);
-                Ok(())
-            }
+            Some(Target::Elem { name, index }) => self.elem_get(&name, &index),
             _ => {
-                // A name the script also uses as an array refuses the
-                // assignment, as `set` does: `foreach a {1} {}` on an array is
-                // `can't set "a": variable is array`.
-                self.scalar_set_guard(text);
-                self.emit_set_var(text);
+                self.emit_get_var(text);
                 Ok(())
             }
         }
+    }
+
+    /// Store the value on top of the stack into `target`, popping it.
+    pub(crate) fn store_target(&mut self, target: &Target) -> Result<(), CompileError> {
+        match target {
+            Target::Elem { name, index } => {
+                self.elem_store(name, index)?;
+                self.emit(Op::Pop, -1);
+            }
+            Target::Scalar(name) => {
+                // A name the script also uses as an array refuses the
+                // assignment, as `set` does: `foreach a {1} {}` on an array is
+                // `can't set "a": variable is array`.
+                self.scalar_set_guard(name);
+                self.emit_set_var(name);
+            }
+        }
+        Ok(())
     }
 
     /// `set a(i) v`, which yields the value it assigned.
@@ -1555,7 +1576,7 @@ impl Compiler {
             c.emit_body_value(&script)?;
             // The key is read *after* the body, from the variable the body may
             // have reassigned.
-            c.emit_get_var(&key);
+            c.load_named(&key)?;
             c.dict_each_step(Step::Collect, -2);
             Ok(())
         })?;
@@ -1639,10 +1660,8 @@ impl Compiler {
                 // The key is assigned first and the value second, as
                 // `DictForLoopCallback` does, so `{k k}` leaves the value.
                 c.emit(Op::Swap, 0);
-                c.scalar_set_guard(&key);
-                c.emit_set_var(&key);
-                c.scalar_set_guard(&value);
-                c.emit_set_var(&value);
+                c.store_named(&key)?;
+                c.store_named(&value)?;
                 body(c)
             },
             |c| {

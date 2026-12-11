@@ -1979,6 +1979,34 @@ impl Compiler {
         (place.frame_operand() << 1) | i64::from(place.in_frame())
     }
 
+    /// The two operands an op that assigns a result variable takes — what to
+    /// call the variable in a refusal, then where it lives, as
+    /// [`Compiler::place_operand`] encodes it — for a variable word that may name
+    /// an array element. A scalar is its name; an element `a(i)` is the pair
+    /// `[a, i]`, its index substituted when the command runs, and the place is
+    /// the array's. [`crate::runtime::set_named`] writes either.
+    pub(crate) fn push_result_var(
+        &mut self,
+        target: &crate::assoc::Target,
+    ) -> Result<(), CompileError> {
+        match target {
+            crate::assoc::Target::Scalar(name) => {
+                self.push_str(name);
+                let encoded = self.place_operand(name);
+                self.emit(Op::LoadInt(encoded), 1);
+            }
+            crate::assoc::Target::Elem { name, index } => {
+                self.push_str(name);
+                self.index_value(index)?;
+                self.emit(Op::MakeArray(2), -1);
+                let place = self.array_place_of(name);
+                let encoded = (place.frame_operand() << 1) | i64::from(place.in_frame());
+                self.emit(Op::LoadInt(encoded), 1);
+            }
+        }
+        Ok(())
+    }
+
     /// Read a variable onto the stack.
     pub(crate) fn emit_get_var(&mut self, name: &str) {
         match self.var_place(name) {

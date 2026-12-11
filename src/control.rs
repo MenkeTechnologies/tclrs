@@ -16,6 +16,7 @@
 
 use fusevm::Op;
 
+use crate::assoc::Target;
 use crate::compiler::{ext, ext_wide, Body, CompileError, Compiler};
 use crate::list;
 use crate::parser::Word;
@@ -346,8 +347,8 @@ impl Compiler {
     pub(crate) fn cmd_catch(&mut self, args: &[Word]) -> Result<(), CompileError> {
         let (body, var, opts_var) = match args {
             [b] => (b, None, None),
-            [b, v] => (b, Some(self.var_name_of(v)?), None),
-            [b, v, o] => (b, Some(self.var_name_of(v)?), Some(self.var_name_of(o)?)),
+            [b, v] => (b, Some(self.target_of(v)?), None),
+            [b, v, o] => (b, Some(self.target_of(v)?), Some(self.target_of(o)?)),
             _ => {
                 return self.error(
                     "wrong # args: should be \"catch script ?resultVarName? ?optionVarName?\"",
@@ -360,9 +361,10 @@ impl Compiler {
         // scalar of a procedure. Any other such `catch` runs
         // `Tcl_CatchObjCmd`, which evaluates the body as a script of its own,
         // so the lines its `-errorline` counts start at the body.
-        let local = |name: &Option<String>| {
-            name.as_deref()
-                .is_none_or(|n| !n.contains("::") && !(n.ends_with(')') && n.contains('(')))
+        let local = |target: &Option<Target>| match target {
+            None => true,
+            Some(Target::Scalar(n)) => !n.contains("::"),
+            Some(Target::Elem { .. }) => false,
         };
         if var.is_some() && (self.scope.is_none() || !local(&var) || !local(&opts_var)) {
             if let Body::Script(script) = &mut script {
@@ -379,8 +381,8 @@ impl Compiler {
         // and the result, in that order — so the result is on top, the options
         // under it, and the code under those, which is the value `catch` is.
         self.depth = entry + 3;
-        self.store_or_drop(var.as_deref());
-        self.store_or_drop(opts_var.as_deref());
+        self.store_target_or_drop(var.as_ref())?;
+        self.store_target_or_drop(opts_var.as_ref())?;
         let to_end = self.emit(Op::Jump(usize::MAX), 0);
 
         let guarded = self.b.current_pos();
@@ -392,11 +394,11 @@ impl Compiler {
         self.catch_depth -= 1;
         compiled?;
         self.emit(Op::Extended(ext::CATCH_END, 0), 0);
-        self.store_or_drop(var.as_deref());
+        self.store_target_or_drop(var.as_ref())?;
         // The script completed, so the options say so: code 0, level 0.
-        if let Some(name) = opts_var.as_deref() {
+        if let Some(target) = opts_var.as_ref() {
             self.push_str("-code 0 -level 0");
-            self.store_or_drop(Some(name));
+            self.store_target(target)?;
         }
         self.emit(Op::LoadInt(0), 1);
 
@@ -741,11 +743,11 @@ impl Compiler {
             let mut vars = h.vars.iter().map(String::as_str);
             let result_var = vars.next();
             let options_var = vars.next();
-            self.store_or_drop(result_var);
+            self.store_or_drop(result_var)?;
             // The options stay, under the handler, for its `-during`.
             if options_var.is_some() {
                 self.emit(Op::Dup, 1);
-                self.store_or_drop(options_var);
+                self.store_or_drop(options_var)?;
             }
             self.emit(Op::Swap, 0);
             self.emit(Op::Pop, -1);
@@ -815,17 +817,26 @@ impl Compiler {
 
     /// Store the top of the stack in `var`, or discard it when `catch` was
     /// given no variable to write.
-    fn store_or_drop(&mut self, var: Option<&str>) {
+    fn store_or_drop(&mut self, var: Option<&str>) -> Result<(), CompileError> {
         match var {
-            Some(name) => {
-                // An array refuses, as `set` does, and the refusal is `catch`'s
-                // own error: `Tcl_CatchObjCmd` returns `TCL_ERROR` when
-                // `Tcl_ObjSetVar2` fails.
-                self.scalar_set_guard(name);
-                self.emit_set_var(name)
-            }
+            // An array refuses, as `set` does, and the refusal is the
+            // command's own error: `Tcl_CatchObjCmd` returns `TCL_ERROR` when
+            // `Tcl_ObjSetVar2` fails. An element `a(i)` is written as one.
+            Some(name) => self.store_named(name),
             None => {
                 self.emit(Op::Pop, -1);
+                Ok(())
+            }
+        }
+    }
+
+    /// [`Compiler::store_or_drop`] for a name already resolved to a target.
+    fn store_target_or_drop(&mut self, var: Option<&Target>) -> Result<(), CompileError> {
+        match var {
+            Some(target) => self.store_target(target),
+            None => {
+                self.emit(Op::Pop, -1);
+                Ok(())
             }
         }
     }

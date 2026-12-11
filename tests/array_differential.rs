@@ -101,6 +101,12 @@ const FIXED: &[&str] = &[
     "puts [list [catch {array a} m] $m]\nputs [list [catch {array anymore nosuch b} m] $m]\nset s 44\nputs [list [catch {array nextelement s b} m] $m]",
     "set a(1) 1\nforeach id {x s-1-b s-1-a s--a {s- 7-a} s-+7-a} {puts [list [catch {array donesearch a $id} m] $m]}\ncatch {array anymore a x} m o\nputs [dict get $o -errorcode]",
     "proc foo {} {set a 44; upvar 0 a x; list [catch {array anymore x b} msg] $msg}\nputs [foo]\nputs [list [catch {array startsearch} m] $m]\nputs [list [catch {array startsearch nosuch} m] $m]",
+    // Result variables that are array elements: `catch`'s two, `try`'s handler
+    // variables and the key and value of `dict for` and `dict map`, whose key
+    // is read back after the body.
+    "catch {set x 1} a(1)\nputs $a(1)\nset i 3\ncatch {error e} a($i) o(x)\nputs $a(3)\nputs [dict get $o(x) -code]\nproc p {} {catch {set x 123} b(1); set b(1)}\nputs [p]\nproc q {} {global a; catch {set x 9} a(1)}\nputs [list [q] $a(1)]",
+    "try {error x} on error {t(m) t(o)} {puts $t(m)}\ntry {set y 5} on ok {r(1)} {puts $r(1)}\ndict for {d(k) d(v)} {1 2} {}\nputs $d(k)$d(v)\nputs [dict map {m(k) v} {1 2} {list $m(k)}]",
+    "set s 1\nputs [list [catch {catch {error z} s(1)} m] $m]\narray set a {}\nputs [list [catch {catch {error z} a} m] $m]",
     // Active searches: ids count up from the newest active one, a created or
     // unset element ends every search of the array while overwriting one does
     // not, and a search is reached through `upvar` and `global` as the same

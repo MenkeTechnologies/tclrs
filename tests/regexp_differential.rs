@@ -192,6 +192,12 @@ const PROGRAMS: &[&str] = &[
     "puts [regexp -inline -- {a{2,3}} aaaa]",
     "puts [regexp -inline -- {a{2,}} aaaa]",
     "puts [regexp -inline -- {a{2}} aaaa]",
+    // Match and result variables that are array elements, with literal and
+    // substituted indices, at the top level, in a procedure and through
+    // `upvar`; a scalar of the array's name refuses the element.
+    "regexp {(b)(c)} abc a(m) a(s) a(t)\nputs [lsort -stride 2 [array get a]]\nset i 2\nregexp -indices {b} abc a($i)\nputs $a(2)\nregexp x abc a(q)\nputs [info exists a(q)]",
+    "regsub -all b abcb x r(1)\nputs $r(1)\nproc p {} {regsub b abc y l(z); return $l(z)}\nputs [p]\nproc q {} {upvar g gg; regexp (b) abc gg(1) gg(2)}\nq\nputs $g(2)",
+    "set a 1\nputs [list [catch {regexp b abc a(x)} m] $m]\nputs [list [catch {regsub b abc x a(y)} m] $m]",
 ];
 
 /// Programs whose *error* must agree with the interpreter's, message included.

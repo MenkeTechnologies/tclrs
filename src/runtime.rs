@@ -5579,6 +5579,29 @@ pub(crate) fn set_scalar(
     Ok(())
 }
 
+/// Write a result variable an op was handed as [`crate::compiler::Compiler::push_result_var`]
+/// pushed it: a name and a scalar's place go through [`set_scalar`]; an
+/// `[array, index]` pair and the array's place set that element, and a
+/// variable that is not an array refuses as `Tcl_ObjSetVar2` does —
+/// `can't set "a(i)": variable isn't array`.
+pub(crate) fn set_named(
+    vm: &mut VM,
+    name: &Value,
+    place: Place,
+    value: Value,
+) -> Result<(), String> {
+    if let Value::Array(pair) = name {
+        if let [array, index] = pair.as_slice() {
+            let (array, index) = (to_tcl_string(array), to_tcl_string(index));
+            crate::assoc::element_map(vm, place)
+                .ok_or_else(|| format!("can't set \"{array}({index})\": variable isn't array"))?
+                .insert(index, value);
+            return Ok(());
+        }
+    }
+    set_scalar(vm, place, &to_tcl_string(name), value)
+}
+
 /// The storage a variable lives in, grown to reach it — the same growth
 /// `VM::set_var` and `VM::set_slot` do, which those cannot be used for here
 /// because both hand back a clone rather than the value itself.

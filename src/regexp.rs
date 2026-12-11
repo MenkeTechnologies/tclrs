@@ -211,9 +211,9 @@ pub(crate) fn compile(c: &mut Compiler, name: &str, args: &[Word]) -> Result<(),
     // script computed is a refusal this command has not yet written code for,
     // which is what lets `Compiler::command` defer it — `if {0} {regexp a b $v}`
     // then costs the script nothing, as it costs tclsh nothing.
-    let var_names = vars
+    let targets = vars
         .iter()
-        .map(|word| c.var_name_of(word))
+        .map(|word| c.target_of(word))
         .collect::<Result<Vec<_>, _>>()?;
 
     c.emit(Op::LoadInt(flags), 1);
@@ -229,11 +229,10 @@ pub(crate) fn compile(c: &mut Compiler, name: &str, args: &[Word]) -> Result<(),
     // A variable travels as where it lives, not as its value: the op assigns to
     // it. Two operands per variable: its name, for the refusal an array earns
     // (`can't set "a": variable is array`), then its place — the index shifted
-    // up by one with the frame-slot bit at the bottom.
-    for name in &var_names {
-        c.push_str(name);
-        let encoded = c.place_operand(name);
-        c.emit(Op::LoadInt(encoded), 1);
+    // up by one with the frame-slot bit at the bottom. An element `a(i)` names
+    // itself as the pair `[a, i]` and lives where its array does.
+    for target in &targets {
+        c.push_result_var(target)?;
     }
 
     let operands = 2 + fixed + 2 * vars.len();
@@ -776,13 +775,13 @@ fn assign(vm: &mut VM, encoded: &Value, value: String) -> Result<(), String> {
 /// The same for a variable the command was handed by name — `regexp`'s match
 /// variables, `regsub`'s result variable — which refuses an array as
 /// `Tcl_ObjSetVar2` does.
-fn assign_named(vm: &mut VM, name: &str, encoded: &Value, value: String) -> Result<(), String> {
+fn assign_named(vm: &mut VM, name: &Value, encoded: &Value, value: String) -> Result<(), String> {
     let raw = match encoded {
         Value::Int(v) => *v,
         other => return Err(format!("regexp: not a variable place: {other:?}")),
     };
     let place = place_at(&Value::Int(raw >> 1), raw & 1 == 1)?;
-    crate::runtime::set_scalar(vm, place, name, Value::Str(Arc::new(value)))
+    crate::runtime::set_named(vm, name, place, Value::Str(Arc::new(value)))
 }
 
 /// Where a match loop stops, which is not the same question for the two
@@ -942,7 +941,7 @@ fn run_regexp(vm: &mut VM, operands: &[Value]) -> Result<(), String> {
             span.map(|(s, e)| subject[s..e].to_string())
                 .unwrap_or_default()
         };
-        assign_named(vm, &to_tcl_string(name), place, text)?;
+        assign_named(vm, name, place, text)?;
     }
     vm.push(Value::Int(if flags & F_ALL != 0 { count } else { 1 }));
     Ok(())
@@ -1028,7 +1027,7 @@ fn run_regsub(interp: Option<&Shared>, vm: &mut VM, operands: &[Value]) -> Resul
         let [name, place] = &operands[operands.len().saturating_sub(2)..] else {
             return Err("regsub: variable place missing".to_string());
         };
-        assign_named(vm, &to_tcl_string(name), place, out)?;
+        assign_named(vm, name, place, out)?;
         vm.push(Value::Int(count));
     } else {
         vm.push(Value::Str(Arc::new(out)));

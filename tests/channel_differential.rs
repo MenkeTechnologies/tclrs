@@ -63,6 +63,9 @@ const PROGRAMS: &[&str] = &[
     // A file ending in a newline leaves eof at 0 until the read past it.
     "set f [open %F w]\nputs $f abc\nclose $f\nset g [open %F]\nputs \"[gets $g v] <$v> [eof $g]\"\nputs \"[gets $g v] <$v> [eof $g]\"\nclose $g",
     "set f [open %F w]\nputs $f {}\nputs $f x\nclose $f\nset g [open %F]\nputs \"[gets $g v] <$v>\"\nputs \"[gets $g v] <$v>\"\nclose $g",
+    // The line variable may be an array element; a scalar of the array's
+    // name refuses it, as `Tcl_ObjSetVar2` does.
+    "set f [open %F w]\nputs $f one\nputs $f two\nclose $f\nset g [open %F]\nset i 1\nputs [gets $g a($i)]\nputs [gets $g a(2)]\nputs [gets $g a(3)]\nputs [lsort -stride 2 [array get a]]\nclose $g\nset s 1\nset g [open %F]\nputs [list [catch {gets $g s(x)} m] $m]\nclose $g",
     // The count is in characters, not bytes.
     "set f [open %F w]\nputs $f \"h\\u00e9llo \\u2603\"\nclose $f\nset g [open %F]\nputs [gets $g v]\nputs [string length $v]\nclose $g",
     // ── read ─────────────────────────────────────────────────────────────
