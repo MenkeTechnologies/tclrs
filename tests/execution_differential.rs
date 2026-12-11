@@ -309,10 +309,10 @@ fn unsupported_constructs_are_refused() {
         // had none. A frame grows a slot for such a name now
         // (`cmd_scope::runtime_slot_alloc`), so it answers too, byte-compared
         // against tclsh in `tests/frame_differential.rs`.
-        (
-            "array set a {x 1}\narray startsearch a",
-            "array startsearch is not supported yet",
-        ),
+        //
+        // `array startsearch` stood here after that, refused for want of a
+        // cursor kept across commands. The search-token family is built now and
+        // byte-compared against tclsh in `tests/array_differential.rs`.
         // This entry was `expr {sin(1)}` until `src/expr_math.rs` landed the
         // whole of `mathfunc(n)`; `sin` is an answer now, so the entry moved
         // to the part of `expr`'s function call that is still not built — a
