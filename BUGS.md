@@ -555,6 +555,11 @@ approximated, and nothing is silently mis-run.
   spelling the chunk keeps (`cmd_namespace::chunk_key`), which is a name of its
   own only in a script lowered for a projection (`Compiler::projected`), because
   everywhere else `::g` and a bare `g` are one variable and must share one name.
+  The frame's variables are a table of their own while the script runs
+  (`runtime::View`), beside the interpreter's rather than in place of it, so a
+  procedure such a script calls sees the globals. `src/levels.rs` keeps the
+  machines waiting on the running one, which is what lets a level reach past the
+  chunk a procedure was compiled in.
   Every procedure activation is projected, including one whose body declares no
   local of its own: a name its script assigns is a local of that activation even
   when a global already wears the name.
@@ -2207,8 +2212,7 @@ than an unexamined one. Measured against the 2000-program run above.
   with a name no Tcl name can be, runs that source, and renames the synthesised
   name out of any diagnostic — so a lambda's parameters are a procedure's frame
   slots and `return` returns from it, whether the text was in the chunk or not.
-  What is left refused is a lambda's third element naming a second namespace,
-  this frontend having one.
+  A lambda's third element is the namespace that source is run in.
 
   **What it cost, and what option 2 would have cost.**
 

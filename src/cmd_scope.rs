@@ -125,6 +125,9 @@ pub(crate) struct BodySlots {
     /// Slot index → the name it was written as. Sparse only in the sense that a
     /// slot never named is absent.
     pub(crate) names: Vec<(String, u16)>,
+    /// The names the body bound to globals, and which. What an `uplevel` into
+    /// the frame needs: the body running it is another procedure's.
+    pub(crate) declared: crate::levels::Declared,
 }
 
 /// Every procedure body of one chunk, innermost last is *not* guaranteed — the
@@ -391,7 +394,22 @@ impl Compiler {
             .map(|(name, slot)| (name.clone(), *slot))
             .collect();
         names.sort_by_key(|(_, slot)| *slot);
-        self.slot_names.push(BodySlots { entry, end, names });
+        let declared = self.bound_names(scope);
+        for (_, key) in &declared {
+            // In the chunk's names, so that two bodies alike but for what they
+            // bind are told apart by the identity this table is keyed by.
+            let name = match self.projected {
+                true => key.as_str(),
+                false => crate::cmd_namespace::store_key(key),
+            };
+            self.b.add_name(name);
+        }
+        self.slot_names.push(BodySlots {
+            entry,
+            end,
+            names,
+            declared: declared.into_iter().collect(),
+        });
     }
 
     /// `upvar ?level? otherVar localVar ?otherVar localVar ...?`.
@@ -426,7 +444,7 @@ impl Compiler {
         // Outside a procedure and outside any `namespace eval`, the relative
         // level 0 is the global frame too: `set x 5; upvar 0 x y` at a script's
         // top level makes `y` another name for `x`, exactly as `upvar #0` does.
-        let at_global_frame = self.scope.is_none() && self.ns.current == "::";
+        let at_global_frame = self.scope.is_none() && self.ns.current == "::" && !self.in_frame;
         let literal_global = level.and_then(|w| w.as_literal()).is_some_and(|text| {
             let parsed = parse_level(text);
             parsed == Some(Level::Absolute(0)) || (at_global_frame && parsed == Some(Level::Up(0)))
@@ -462,12 +480,7 @@ impl Compiler {
                 // with a run-time registration on the interpreter, and the two
                 // agree because they say the same thing.
                 for (other, local) in &bound {
-                    self.emit(Op::LoadInt(NO_SLOT), 1);
-                    self.push_str(local);
-                    self.emit(Op::LoadInt(1), 1);
-                    self.push_str("#0");
-                    self.push_str(other);
-                    self.emit(Op::Extended(ext::UPVAR, 5), -4);
+                    self.emit_global_link(local, other);
                     self.emit(Op::Pop, -1);
                 }
                 self.push_empty();
@@ -528,6 +541,16 @@ impl Compiler {
         Ok(())
     }
 
+    /// `upvar #0 other local` outside a procedure, as the op that makes it.
+    pub(crate) fn emit_global_link(&mut self, local: &str, other: &str) {
+        self.emit(Op::LoadInt(NO_SLOT), 1);
+        self.push_str(local);
+        self.emit(Op::LoadInt(1), 1);
+        self.push_str("#0");
+        self.push_str(other);
+        self.emit(Op::Extended(ext::UPVAR, 5), -4);
+    }
+
     /// The slot a link descriptor for the local `name` lives in.
     ///
     /// A name that is already a local is refused, as `TclPtrObjMakeUpvarIdx`
@@ -565,6 +588,11 @@ impl Compiler {
     /// a frame slot, and outside one it is a global that is now another spelling
     /// of a second global. Both are followed by [`Compiler::var_place`].
     fn bind_alias(&mut self, local: &str, other: &str) -> Result<(), CompileError> {
+        if self.scope.is_none() && self.in_frame {
+            let other = crate::cmd_namespace::resolve("::", other);
+            self.top_aliases.insert(local.to_string(), other);
+            return Ok(());
+        }
         let Some(scope) = self.scope.as_mut() else {
             // Both sides are stored under the table key: the pair is between two
             // variables, and `::a` and `a` are one variable.
@@ -702,6 +730,24 @@ pub(crate) fn upvar_op(interp: &Shared, vm: &mut VM, argc: u8) -> Result<(), Tcl
             // the real values in (`uplevel #0 [list upvar #0 ::tk::Priv.$disp
             // ::tk::Priv]`, `library/tk.tcl:257`).
             let (base, elem) = split_element(other);
+            // In a script that runs in a procedure's frame the local name is that
+            // frame's, bound to the global from here on.
+            let in_view = interp.lock().expect("interpreter lock").view.is_some();
+            if in_view {
+                if target != 0 || elem.is_some() {
+                    return Err(TclError::plain(format!(
+                        "\"upvar\" to \"{other}\" from a script run in a procedure's frame is not \
+                         supported yet"
+                    )));
+                }
+                let key = crate::cmd_namespace::resolve("::", &base);
+                interp
+                    .lock()
+                    .expect("interpreter lock")
+                    .bind_in_view(local, &key)
+                    .map_err(TclError::plain)?;
+                continue;
+            }
             if elem.is_some() {
                 return Err(TclError::plain(format!(
                     "\"upvar\" outside a procedure to the array element \"{other}\" is not \
@@ -712,7 +758,8 @@ pub(crate) fn upvar_op(interp: &Shared, vm: &mut VM, argc: u8) -> Result<(), Tcl
             crate::runtime::alias_global(interp, local, &base).map_err(TclError::plain)?;
             continue;
         }
-        let link = resolve_target(interp, vm, target, other)?;
+        let absolute = level_word.starts_with('#');
+        let link = resolve_target(interp, vm, target, absolute, other)?;
         let cell = crate::runtime::var_cell(vm, Place::Slot(*slot as u16))
             .ok_or_else(|| TclError::plain("\"upvar\" outside a procedure"))?;
         *cell = link.encode();
@@ -744,17 +791,52 @@ fn resolve_target(
     interp: &Shared,
     vm: &mut VM,
     target: i64,
+    absolute: bool,
     other: &str,
 ) -> Result<Link, TclError> {
+    use crate::levels::{Holder, Outer};
     // `a(i)` is an array element wherever the name came from: `TclObjLookupVar`
     // splits on the first `(` with the name ending at the final `)`, which is the
     // same split `crate::assoc::target_of` makes for a literal.
     let (base, elem) = split_element(other);
     let qualified = base.contains("::");
-    let home = if target == 0 || qualified {
-        Home::Global(global_home(interp, vm, &base)?)
+    let (home, elem) = if qualified || (target == 0 && absolute) {
+        let key = crate::cmd_namespace::resolve("::", &base);
+        (Home::Global(global_home(interp, vm, &key)?), elem)
+    } else if target > crate::levels::base() {
+        // A name the target's body bound to a global is that global.
+        let bound = crate::runtime::frame_of_level(vm, target)
+            .and_then(|frame| frame_slots(vm, frame))
+            .and_then(|body| body.declared.get(&base).cloned());
+        match bound {
+            Some(key) => (Home::Global(global_home(interp, vm, &key)?), elem),
+            None => (frame_home(vm, target, &base)?, elem),
+        }
     } else {
-        frame_home(vm, target, &base)?
+        // The top of this run, or a level of a run further out.
+        let (key, inner) = match crate::levels::holder(vm, target) {
+            Some(Holder::Namespace(ns)) => (crate::cmd_namespace::resolve(&ns, &base), None),
+            Some(Holder::View(view, _)) => {
+                let state = interp.lock().expect("interpreter lock");
+                let key =
+                    state
+                        .bound_in(view, &base)
+                        .unwrap_or_else(|| match state.view == Some(view) {
+                            true => base.clone(),
+                            false => Outer::View(view, base.clone()).key(),
+                        });
+                (key, None)
+            }
+            Some(Holder::Frame { run, frame }) => {
+                crate::levels::frame_key(interp, run, frame, &base)
+                    .ok_or_else(|| TclError::plain(format!("bad level \"{target}\"")))?
+            }
+            None => return Err(TclError::plain(format!("bad level \"{target}\""))),
+        };
+        if key.starts_with('\u{0}') {
+            crate::levels::suspend(vm);
+        }
+        (Home::Global(global_home(interp, vm, &key)?), elem.or(inner))
     };
     // The slot may hold a descriptor rather than a value, when the target is
     // itself a name the *target's* frame bound with `upvar`. Linking to the
@@ -789,23 +871,31 @@ fn split_element(name: &str) -> (String, Option<String>) {
 /// The index in the running chunk's global projection that holds `name`,
 /// interning it past the end of the chunk's own name table when the table does
 /// not carry it — which is the whole point of a *computed* target name.
-fn global_home(interp: &Shared, vm: &mut VM, name: &str) -> Result<u16, TclError> {
+///
+/// While a script runs in a frame, a bare name is that frame's variable and only
+/// one written with its `::` is the interpreter's, so there the two are kept
+/// apart. A key [`crate::levels::Outer`] made is always interned.
+pub(crate) fn global_home(interp: &Shared, vm: &mut VM, name: &str) -> Result<u16, TclError> {
+    use crate::cmd_namespace::is_namespaced;
+    let in_view = interp.lock().expect("interpreter lock").view.is_some();
     let key = crate::cmd_namespace::store_key(name).to_string();
     // The chunk may hold the name under either spelling — `::x` when the code it
     // was compiled from wrote the prefix — and both are the one variable, so the
     // table is searched by the key rather than by the spelling. Missing this
     // would intern a *second* projection entry for a variable the chunk already
     // carries, and the two would disagree.
-    if let Some(idx) = vm
-        .chunk
-        .names
-        .iter()
-        .position(|n| crate::cmd_namespace::store_key(n) == key)
-    {
+    if let Some(idx) = vm.chunk.names.iter().position(|n| {
+        crate::cmd_namespace::store_key(n) == key
+            && (!in_view || is_namespaced(n) == is_namespaced(name))
+    }) {
         return u16::try_from(idx).map_err(|_| {
             TclError::plain(format!("\"upvar\" cannot reach the variable \"{name}\""))
         });
     }
+    let key = match in_view && is_namespaced(name) && !name.starts_with('\u{0}') {
+        true => crate::cmd_namespace::chunk_key(&key),
+        false => key,
+    };
     crate::runtime::intern_overflow(interp, vm, &key)
         .map_err(|msg| TclError::plain(format!("\"upvar\" cannot reach \"{name}\": {msg}")))
 }
@@ -896,8 +986,8 @@ pub(crate) fn dict_with_home(
 ) -> Result<Option<Link>, TclError> {
     let (base, elem) = split_element(key);
     let level = crate::runtime::current_level(vm);
-    if level == 0 || base.contains("::") {
-        let home = Home::Global(global_home(interp, vm, &base)?);
+    if let Some(key) = global_named(interp, vm, &base, &Default::default()) {
+        let home = Home::Global(global_home(interp, vm, &key)?);
         return Ok(Some(Link { home, elem }));
     }
     if let Some(home) = frame_home_opt(vm, level, &base)? {
@@ -1008,11 +1098,9 @@ pub(crate) fn dynamic_link(
 ) -> Result<Link, TclError> {
     let (base, elem) = split_element(name);
     let level = crate::runtime::current_level(vm);
-    let is_global = level == 0
-        || base.contains("::")
-        || crate::list::split(declared).is_ok_and(|names| names.contains(&base));
-    if is_global {
-        let home = Home::Global(global_home(interp, vm, &base)?);
+    let declared = crate::levels::decode_declared(declared);
+    if let Some(key) = global_named(interp, vm, &base, &declared) {
+        let home = Home::Global(global_home(interp, vm, &key)?);
         return Ok(Link { home, elem });
     }
     let home = match frame_home_opt(vm, level, &base)? {
@@ -1040,6 +1128,37 @@ pub(crate) fn dynamic_link(
     // is wherever that points.
     let link = Link { home, elem };
     Ok(link_of_home(vm, &link).unwrap_or(link))
+}
+
+/// The global the computed name `base` spells where the command stands, as the
+/// chunk would spell it, or `None` for a local of the running activation.
+///
+/// Outside an activation every name is one: a namespace's variable, or — in a
+/// script running in a frame further out — a variable of that frame, which such
+/// a script addresses as its bare globals.
+fn global_named(
+    interp: &Shared,
+    vm: &VM,
+    base: &str,
+    declared: &crate::levels::Declared,
+) -> Option<String> {
+    use crate::cmd_namespace::resolve;
+    if let Some(key) = declared.get(base) {
+        return Some(key.clone());
+    }
+    let site = crate::levels::site_in(vm);
+    let at_top = crate::runtime::levels(vm).is_empty();
+    if base.contains("::") {
+        return Some(resolve(&site.ns, base));
+    }
+    if !at_top {
+        return None;
+    }
+    let state = interp.lock().expect("interpreter lock");
+    Some(match state.frame_declared() {
+        Some(bound) => bound.get(base).cloned().unwrap_or_else(|| base.to_string()),
+        None => resolve(&site.ns, base),
+    })
 }
 
 /// [`ext::DYN_GET`]: `[declared, name]` → what that variable holds.
@@ -1132,16 +1251,18 @@ pub(crate) fn dyn_set_op(interp: &Shared, vm: &mut VM) -> Result<(), TclError> {
     let link = dynamic_link(interp, vm, &name, &declared)?;
     // A global constant: the one place a computed name can find out that the
     // variable it spells was made one.
-    let global = name.starts_with("::")
-        || crate::list::split(&declared).is_ok_and(|d| d.contains(&name))
-        || crate::runtime::current_level(vm) == 0;
-    if global
-        && interp
+    let bound = crate::levels::decode_declared(&declared);
+    let global = global_named(interp, vm, &name, &bound).filter(|key| {
+        crate::cmd_namespace::is_namespaced(key)
+            || interp.lock().expect("interpreter lock").view.is_none()
+    });
+    if global.is_some_and(|key| {
+        interp
             .lock()
             .expect("interpreter lock")
             .consts
-            .contains(crate::cmd_namespace::store_key(&name))
-    {
+            .contains(crate::cmd_namespace::store_key(&key))
+    }) {
         return Err(TclError::plain(format!(
             "can't set \"{name}\": variable is a constant"
         )));
@@ -1178,9 +1299,12 @@ fn is_global_access(interp: &Shared, vm: &VM, name: &str, declared: &str) -> boo
     {
         return false;
     }
-    name.starts_with("::")
-        || crate::list::split(declared).is_ok_and(|d| d.contains(&name.to_string()))
-        || crate::runtime::current_level(vm) == 0
+    let (base, _) = split_element(name);
+    let bound = crate::levels::decode_declared(declared);
+    global_named(interp, vm, &base, &bound).is_some_and(|key| {
+        crate::cmd_namespace::is_namespaced(&key)
+            || interp.lock().expect("interpreter lock").view.is_none()
+    })
 }
 
 /// [`ext::DYN_UNSET`]: `[declared, name]` → nothing.
@@ -1259,36 +1383,12 @@ pub(crate) fn dyn_exists_op(vm: &mut VM, interp: &Shared) -> Result<(), TclError
     let declared = to_tcl_string(&vm.pop());
     let (base, elem) = split_element(&name);
     let level = crate::runtime::current_level(vm);
-    let is_global = level == 0
-        || base.contains("::")
-        || crate::list::split(&declared).is_ok_and(|names| names.contains(&base));
+    let declared = crate::levels::decode_declared(&declared);
 
-    let home = if is_global {
-        let key = crate::cmd_namespace::store_key(&base).to_string();
-        match vm
-            .chunk
-            .names
-            .iter()
-            .position(|n| crate::cmd_namespace::store_key(n) == key)
-            .and_then(|idx| u16::try_from(idx).ok())
-        {
-            Some(idx) => Some(Home::Global(idx)),
-            // Not in this chunk's projection: the interpreter may still carry
-            // it, and asking there costs nothing and creates nothing.
-            None => {
-                let held = crate::runtime::global_value(interp, &key);
-                let set = match (&held, &elem) {
-                    (None, _) | (Some(Value::Undef), _) => false,
-                    (Some(Value::Hash(map)), Some(key)) => {
-                        matches!(map.get(key), Some(v) if *v != Value::Undef)
-                    }
-                    (Some(_), Some(_)) => false,
-                    (Some(_), None) => true,
-                };
-                vm.push(Value::Int(i64::from(set)));
-                return Ok(());
-            }
-        }
+    let home = if let Some(key) = global_named(interp, vm, &base, &declared) {
+        // Interned past the chunk's own names when it is not among them, which
+        // is a copy of the variable's value and creates no variable.
+        Some(Home::Global(global_home(interp, vm, &key)?))
     } else {
         match frame_home_opt(vm, level, &base)? {
             Some(home) => Some(home),

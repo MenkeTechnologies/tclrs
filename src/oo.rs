@@ -1790,6 +1790,24 @@ impl Oo {
     }
 }
 
+impl Oo {
+    /// How many method and definition contexts are open.
+    pub(crate) fn depth(&self) -> usize {
+        self.stack.len()
+    }
+
+    /// Take the contexts past `depth` off, for code further out to run without
+    /// them; [`Oo::put_back`] returns them.
+    pub(crate) fn set_aside(&mut self, depth: usize) -> Vec<Frame> {
+        self.stack.split_off(depth.min(self.stack.len()))
+    }
+
+    pub(crate) fn put_back(&mut self, depth: usize, contexts: Vec<Frame>) {
+        self.stack.truncate(depth);
+        self.stack.extend(contexts);
+    }
+}
+
 /// The namespace a call compiled in `ns` runs in — [`METHOD_NS`] mapped to the
 /// running object's namespace.
 pub(crate) fn current_ns(interp: &Shared, ns: &str) -> String {

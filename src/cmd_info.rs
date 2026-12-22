@@ -908,20 +908,16 @@ fn user_name() -> String {
 /// which differs from tclsh when the body assigned to a formal, or when an
 /// expanded call left a default standing in for an argument.
 fn level_words(vm: &VM, level: i64) -> Vec<String> {
-    let activations: Vec<usize> = vm
-        .frames
-        .iter()
-        .enumerate()
-        .filter(|(_, f)| f.entry_ip.is_some())
-        .map(|(i, _)| i)
-        .collect();
-    let Some(&at) = usize::try_from(level - 1)
-        .ok()
-        .and_then(|n| activations.get(n))
-    else {
-        return Vec::new();
-    };
-    call_words(vm, at)
+    if level > crate::levels::base() {
+        return crate::runtime::frame_of_level(vm, level)
+            .map(|at| call_words(vm, at))
+            .unwrap_or_default();
+    }
+    match crate::levels::activation_of(vm, level) {
+        // SAFETY: the run is waiting, and the reference ends with this call.
+        Some((run, frame)) => call_words(unsafe { crate::levels::waiting_vm(run) }, frame),
+        None => Vec::new(),
+    }
 }
 
 /// The words of the call that pushed `vm.frames[at]`, a procedure activation:
@@ -937,6 +933,13 @@ pub(crate) fn call_words(vm: &VM, at: usize) -> Vec<String> {
         .and_then(|entry| crate::oo::method_call_words(&vm.chunk, entry))
     {
         return words;
+    }
+    // A body run on a VM of its own was called from another chunk, by words the
+    // call recorded.
+    if frame.return_ip == vm.chunk.ops.len() && at == 1 {
+        if let Some(words) = crate::levels::entry_words(vm) {
+            return words;
+        }
     }
     // The call op of the caller, which the frame remembers the way back to.
     // `return_ip` is the op after the call, so a call that is the chunk's last

@@ -287,6 +287,17 @@ impl NsCtx {
 /// unchanged, which is why a script that uses no namespace lowers to exactly the
 /// bytecode it lowered to before.
 pub(crate) fn global_key(c: &Compiler, name: &str) -> String {
+    let key = declared_key(c, name);
+    // In a chunk compiled for a view a bare name is a frame's local, so a body's
+    // globals are spelled with their `::` there.
+    if c.scope.is_some() && c.projected && !name.starts_with('\u{0}') {
+        return chunk_key(&key);
+    }
+    key
+}
+
+/// [`global_key`] before a projected chunk's spelling is applied.
+pub(crate) fn declared_key(c: &Compiler, name: &str) -> String {
     // The compiler's own hidden loop state is named with a leading NUL. It is
     // not a Tcl variable and must not be qualified.
     if name.starts_with('\u{0}') {
@@ -322,8 +333,17 @@ fn resolve_var(c: &Compiler, name: &str) -> String {
     if name.contains("::") {
         return store_key(&resolve(&c.ns.current, name)).to_string();
     }
-    if c.ns.at_global() {
+    // A bare name of a script running in a frame is the frame's, whatever
+    // namespace the script's commands resolve from.
+    if c.in_frame && c.scope.is_none() {
         return name.to_string();
+    }
+    if c.ns.at_global() {
+        // Inside a `namespace eval` of such a script it is not.
+        return match c.projected && c.scope.is_none() {
+            true => chunk_key(name),
+            false => name.to_string(),
+        };
     }
     store_key(&resolve(&c.ns.current, name)).to_string()
 }
@@ -856,6 +876,8 @@ impl Compiler {
         self.emit(Op::Pop, -1);
 
         let outer = std::mem::replace(&mut self.ns.current, target);
+        let outer_frame = std::mem::replace(&mut self.in_frame, false);
+        let start = self.b.current_pos();
         // The body is parsed from its own text, so its commands are numbered
         // from 1 and must not move the line a failure is reported at.
         self.body_depth += 1;
@@ -863,6 +885,9 @@ impl Compiler {
         let result = self.script_value(&script);
         self.emap.leave_body(container);
         self.body_depth -= 1;
+        let end = self.b.current_pos();
+        self.note_namespace(start, end);
+        self.in_frame = outer_frame;
         self.ns.current = outer;
         result
     }
@@ -898,6 +923,8 @@ impl Compiler {
                     }
                     scope.globals.insert(name.clone());
                 }
+            } else if self.in_frame {
+                self.bind_in_frame(&name, &fqn);
             }
             // A value makes this an assignment; the last name may have none, in
             // which case the variable is only declared and stays unset.
@@ -912,6 +939,15 @@ impl Compiler {
         }
         self.push_empty();
         Ok(())
+    }
+
+    /// `global` or `variable` in a script that runs in a procedure's frame: the
+    /// name stands for `fqn` in the rest of the script, and in the frame from
+    /// then on, which the `upvar #0` this emits records.
+    fn bind_in_frame(&mut self, name: &str, fqn: &str) {
+        self.top_aliases.insert(name.to_string(), fqn.to_string());
+        self.emit_global_link(name, fqn);
+        self.emit(Op::Pop, -1);
     }
 
     /// `classvariable name ...` in a method body, every name written out: each
@@ -973,6 +1009,15 @@ impl Compiler {
     /// record is scoped to the body by [`Compiler::ns_proc`], so two procedures
     /// of one namespace may declare the same name each way.
     pub(crate) fn ns_global(&mut self, args: &[Word]) -> Result<(), CompileError> {
+        if self.in_frame && self.scope.is_none() {
+            for w in args {
+                let name = self.var_name_of(w)?;
+                let fqn = resolve("::", &name);
+                self.bind_in_frame(tail(&name), &fqn);
+            }
+            self.push_empty();
+            return Ok(());
+        }
         if self.scope.is_some() && !self.ns.at_global() {
             let here = self.ns.current.clone();
             for w in args {
@@ -1018,8 +1063,23 @@ impl Compiler {
         // A declaration inside the body belongs to the body. Saving the table
         // here and restoring it after is what scopes `variable` and `global` to
         // one procedure, without the body's own lowering having to know.
+        // The body belongs to the namespace of the procedure's name, not to the one
+        // the `proc` was written in: `Tcl_ProcObjCmd` binds the command in the
+        // namespace its name qualifies, and a call runs in the command's.
         let outer_links = self.ns.links.clone();
+        let home = args
+            .first()
+            .and_then(|w| w.as_literal())
+            // A method's own procedure is named by a description, which may hold
+            // `::`s that qualify nothing.
+            .filter(|name| !name.contains(crate::oo::METHOD_PROC_PREFIX))
+            .map(|name| parent_of(&resolve("::", name)));
+        let outer = self.ns.current.clone();
+        if let Some(home) = home {
+            self.ns.current = home;
+        }
         let compiled = self.cmd_proc(args);
+        self.ns.current = outer;
         self.ns.links = outer_links;
         compiled?;
         // `proc` leaves the empty string; the announcement leaves it too, so the

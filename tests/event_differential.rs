@@ -181,6 +181,9 @@ const PROGRAMS: &[&str] = &[
     // The third element of a lambda names the namespace, and `::` is the one
     // this frontend has.
     "puts [apply {{x} {expr {$x+1}} ::} 41]",
+    // Any other namespace is the one the body runs in, written out or computed.
+    "namespace eval ns {variable v 3; proc h {x} {return h$x}}\nputs [apply {{x} {variable v; list $v [h $x] [namespace current]} ::ns} 1]",
+    "namespace eval ns {variable v 3; proc h {x} {return h$x}}\nset L {{x} {variable v; list $v [h $x] [namespace current]} ::ns}\nputs [apply $L 1]",
     // ── info: constants and the version ──
     "puts [info tclversion]",
     // `info patchlevel` is deliberately NOT compared: it is the release each
@@ -501,19 +504,7 @@ fn unreachable_scopes_are_refused() {
         // the procedure it is — `runtime::apply_op` synthesises `proc` and calls
         // it — so a computed lambda is now the same answer tclsh gives, compared
         // against it in `PROGRAMS` above.
-        //
-        // The namespace is what is left: a lambda's third element names the
-        // namespace its body runs in, and this frontend has one.
-        (
-            "namespace eval ns {}\nputs [apply {{x} {expr {$x}} ::ns} 1]",
-            "the namespace \"::ns\" of a lambda is not supported yet",
-        ),
-        // Computed as well as written out, since neither can reach a second
-        // namespace.
-        (
-            "namespace eval ns {}\nset L {{x} {expr {$x}} ::ns}\nputs [apply $L 1]",
-            "the namespace \"::ns\" of a lambda is not supported yet",
-        ),
+        // Its third element, the namespace its body runs in, is compared there too.
         // A coroutine cannot suspend out of a script run in another frame: the
         // script is a machine of its own, and `yield` would have to unwind the
         // one that started it.

@@ -235,6 +235,9 @@ pub fn prescan(procs: &mut HashMap<String, Signature>, script: &Script) {
 pub(crate) struct RuntimeProc {
     chunk: Arc<fusevm::Chunk>,
     entry: usize,
+    /// Whether the chunk was compiled for a view, where a bare name is not a
+    /// global ([`crate::runtime::NO_VIEW`]).
+    projected: bool,
     sig: Signature,
 }
 
@@ -289,7 +292,12 @@ pub(crate) fn define_op(interp: &Shared, vm: &mut VM) -> Result<(), TclError> {
     sig.body = Some(body);
     let mut state = interp.lock().expect("interpreter lock");
     let chunk = running_chunk(&state, vm);
-    let defined = RuntimeProc { chunk, entry, sig };
+    let defined = RuntimeProc {
+        chunk,
+        entry,
+        projected: state.view.is_some(),
+        sig,
+    };
     state.commands.insert(table_key(&name).to_string(), defined);
     drop(state);
     // `proc` itself evaluates to the empty string.
@@ -379,7 +387,7 @@ pub(crate) fn call_compiled(
     p: &RuntimeProc,
     actuals: Vec<Value>,
 ) -> Result<Value, TclError> {
-    crate::runtime::call_in_chunk(interp, &p.chunk, p.entry, actuals)
+    crate::runtime::call_in_chunk(interp, &p.chunk, p.entry, p.projected, actuals)
 }
 
 /// Run the command `words` spells and answer its value, synchronously: an
@@ -402,6 +410,7 @@ pub(crate) fn call_words_sync(
         Some(p) => {
             let actuals = actuals(&name, &p.sig, args).map_err(TclError::plain)?;
             crate::runtime::with_written_back(interp, vm, |interp| {
+                crate::levels::called_as(words.to_vec());
                 call_compiled(interp, &p, actuals)
             })
         }
@@ -632,9 +641,12 @@ fn enter_elsewhere(
 ) -> Result<(), TclError> {
     let actuals = actuals(name, &p.sig, args).map_err(TclError::plain)?;
     let chunk = Arc::clone(&p.chunk);
-    let entry = p.entry;
+    let (entry, projected) = (p.entry, p.projected);
+    let mut words = vec![Value::Str(Arc::new(name.to_string()))];
+    words.extend_from_slice(args);
     let value = crate::runtime::with_written_back(interp, vm, |interp| {
-        crate::runtime::call_in_chunk(interp, &chunk, entry, actuals)
+        crate::levels::called_as(words);
+        crate::runtime::call_in_chunk(interp, &chunk, entry, projected, actuals)
     })?;
     vm.push(value);
     Ok(())
@@ -766,15 +778,22 @@ pub(crate) fn expand_call_op(interp: &Shared, vm: &mut VM, argc: u8) -> Result<(
         return Ok(());
     };
     let name = to_tcl_string(first);
+    // The name resolves in the namespace the command was written in first.
+    let scoped = ns
+        .as_deref()
+        .filter(|_| !name.starts_with("::"))
+        .map(|ns| crate::cmd_namespace::resolve(ns, &name))
+        .filter(|scoped| defined_proc(interp, scoped).is_some())
+        .unwrap_or_else(|| name.clone());
     // An execution trace on the command makes the call synchronous: the callee
     // runs to its end here, and `leave` is told what it did.
-    let enters = crate::cmd_trace::execution_scripts(interp, &name, "enter");
-    let leaves = crate::cmd_trace::execution_scripts(interp, &name, "leave");
+    let enters = crate::cmd_trace::execution_scripts(interp, &scoped, "enter");
+    let leaves = crate::cmd_trace::execution_scripts(interp, &scoped, "leave");
     if !enters.is_empty() || !leaves.is_empty() {
         let line_text = list::join(&words.iter().map(to_tcl_string).collect::<Vec<_>>());
         crate::cmd_trace::run_scripts(interp, vm, &enters, &[line_text.clone(), "enter".into()])
             .map_err(|e| here(e.msg))?;
-        let defined = defined_proc(interp, &name);
+        let defined = defined_proc(interp, &scoped);
         let outcome = match &defined {
             Some(p) => enter_elsewhere(interp, vm, &name, p, args),
             None if crate::names::is_command(&name) => {
@@ -802,7 +821,7 @@ pub(crate) fn expand_call_op(interp: &Shared, vm: &mut VM, argc: u8) -> Result<(
     // name, which cannot happen — `proc` refuses a built-in name — but the order
     // is the one tclsh resolves in, and one lookup answers both questions: which
     // procedure to enter, or whether to fall through to the compiler.
-    let defined = defined_proc(interp, &name);
+    let defined = defined_proc(interp, &scoped);
     if defined.is_none() && crate::names::is_command(&name) {
         return as_script(interp, vm, &words, Some(&declared)).map_err(|e| TclError {
             info: e.info.clone(),
@@ -1016,6 +1035,7 @@ impl Compiler {
         if let Some(scope) = body_scope {
             self.b.set_sub_slot_names(entry, slot_names_of(&scope));
             self.publish_slot_names(&scope, entry, after);
+            self.note_namespace(entry, after);
         }
         if at_top {
             // The address book `Op::Call` and `coroutine` resolve through. Only

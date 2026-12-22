@@ -68,6 +68,7 @@ pub(crate) mod errinfo;
 pub(crate) mod errorcode;
 pub mod expr;
 pub mod expr_math;
+pub(crate) mod levels;
 pub mod list;
 mod list_spans;
 pub mod lsp;

@@ -238,10 +238,15 @@ fn read(
         Some(i) => format!("{name}({i})"),
         None => name.to_string(),
     };
-    let value = ns
-        .keys(name)
-        .into_iter()
-        .find_map(|key| read_global(interp, &key));
+    // In a procedure's frame a bare name is that frame's and nothing else's.
+    let framed = interp.lock().expect("interpreter lock").view.is_some();
+    let value = match framed && !name.contains("::") {
+        true => read_global(interp, name),
+        false => ns
+            .keys(name)
+            .into_iter()
+            .find_map(|key| read_global(interp, &key)),
+    };
     match (value, index) {
         (None, _) | (Some(Value::Undef), _) => Err(TclError::plain(format!(
             "can't read \"{spelled}\": no such variable"

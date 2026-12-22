@@ -34,6 +34,12 @@ pub(crate) const CONST_MARK: char = '\u{1}';
 pub(crate) const TRACE_MARK: char = '\u{2}';
 /// The same, for a command that holds an execution trace.
 pub(crate) const EXEC_MARK: char = '\u{3}';
+/// The same, for the namespace a nested script runs in when that is not the
+/// global one.
+pub(crate) const NS_MARK: char = '\u{4}';
+/// The same, for a name the frame a nested script runs in bound to a global: the
+/// list of the name and the variable it stands for.
+pub(crate) const BOUND_MARK: char = '\u{5}';
 
 /// Extension opcode ids owned by this frontend.
 pub mod ext {
@@ -1085,11 +1091,18 @@ fn lower(
     // Both extra passes, and both reasons a second one is needed: a name used
     // as an array, and a `proc` whose definition only happens when the
     // enclosing code runs.
-    let first = Compiler::run(script, ArrayNames::new(), HashSet::new(), debug, projected)?;
-    let (mut chunk, tolerant, incr_sites, procs, slot_names, slot_reads, cmd_map) =
+    // What the interpreter knows about the names rides in `known` under markers;
+    // the two that say what a name *is* hold for both passes.
+    let bindings: ArrayNames = known
+        .iter()
+        .filter(|name| name.starts_with([NS_MARK, BOUND_MARK]))
+        .cloned()
+        .collect();
+    let first = Compiler::run(script, bindings, HashSet::new(), debug, projected)?;
+    let (mut chunk, tolerant, incr_sites, procs, (slot_names, regions), slot_reads, cmd_map) =
         if first.seen_arrays.is_empty() && first.seen_runtime.is_empty() && known.is_empty() {
             let procs = signature_table(&first);
-            let names = first.slot_names.clone();
+            let names = (first.slot_names.clone(), first.regions.clone());
             (
                 first.b.build(),
                 first.tolerant_reads,
@@ -1106,7 +1119,7 @@ fn lower(
             let reads = second.tolerant_reads.clone();
             let incrs = second.incr_sites.clone();
             let procs = signature_table(&second);
-            let names = second.slot_names.clone();
+            let names = (second.slot_names.clone(), second.regions.clone());
             let slot_reads = second.slot_reads.clone();
             (
                 second.b.build(),
@@ -1137,6 +1150,7 @@ fn lower(
     // the enclosing chunk and attributed by op range instead — see
     // [`crate::cmd_scope`].
     crate::cmd_scope::note_slot_names(&chunk, &slot_names);
+    crate::levels::note_regions(&chunk, &regions);
     Ok(chunk)
 }
 
@@ -1448,7 +1462,17 @@ pub(crate) struct Compiler {
     /// Global names an `upvar #0` *outside* a procedure bound to another global
     /// while the script was read. The same compile-time binding `Scope::aliases`
     /// is, for the scope that has no `Scope` — see [`crate::cmd_scope`].
+    ///
+    /// For a script that runs in a procedure's frame it also starts out with the
+    /// names that frame bound to globals ([`crate::levels::Declared`]).
     pub(crate) top_aliases: crate::cmd_scope::Aliases,
+    /// Which stretches of the chunk were lowered in which namespace; see
+    /// [`crate::levels::namespace_at`].
+    pub(crate) regions: Vec<crate::levels::Region>,
+    /// Whether a bare name at the point being lowered is a variable of the frame
+    /// the script runs in: a projected script's own code, outside any `namespace
+    /// eval` it holds.
+    pub(crate) in_frame: bool,
     /// Whether the failure now propagating is one the reference interpreter
     /// only reports when the command runs, set where the failure is *raised*
     /// rather than guessed from its wording.
@@ -1501,6 +1525,21 @@ impl Compiler {
             .into_iter()
             .map(|name| name[EXEC_MARK.len_utf8()..].to_string())
             .collect();
+        let (facts, arrays): (ArrayNames, ArrayNames) = arrays
+            .into_iter()
+            .partition(|name| name.starts_with([NS_MARK, BOUND_MARK]));
+        let mut ns = crate::cmd_namespace::NsCtx::default();
+        let mut top_aliases = crate::cmd_scope::Aliases::default();
+        for fact in &facts {
+            if let Some(name) = fact.strip_prefix(NS_MARK) {
+                ns.current = name.to_string();
+            } else if let Ok([name, key]) =
+                <[String; 2]>::try_from(crate::list::split(&fact[1..]).unwrap_or_default())
+            {
+                top_aliases.insert(name, key);
+            }
+        }
+        let start = ns.current.clone();
         let mut c = Compiler {
             b: ChunkBuilder::new(),
             tolerant_reads: Vec::new(),
@@ -1534,19 +1573,28 @@ impl Compiler {
             projected,
             subst_depth: 0,
             deferrable: false,
-            ns: crate::cmd_namespace::NsCtx::default(),
+            ns,
             slot_names: crate::cmd_scope::SlotNames::default(),
-            top_aliases: crate::cmd_scope::Aliases::default(),
+            regions: Vec::new(),
+            in_frame: projected,
+            top_aliases,
         };
         // Signatures are collected before anything is emitted so a procedure
         // may call one that the script defines further down, which is legal in
         // Tcl as long as the call is not reached first.
-        crate::procs::prescan(&mut c.procs, script);
+        if start == "::" {
+            crate::procs::prescan(&mut c.procs, script);
+        } else {
+            crate::cmd_namespace::prescan(&mut c.procs, script, &start);
+        }
         // The same, for the procedures a `namespace eval` block defines, under
         // the qualified names they take.
-        crate::cmd_namespace::prescan_script(&mut c.procs, script, "::");
+        crate::cmd_namespace::prescan_script(&mut c.procs, script, &start);
         crate::coro::prescan(&mut c.coros, script);
         c.script_value(script)?;
+        let end = c.b.current_pos();
+        c.note_namespace(0, end + 1);
+        c.settle_regions();
         // What this script traced rides in the set the second pass is seeded
         // from, marked, so a name traced *below* a read of it is lowered as
         // traced there too.
@@ -1811,9 +1859,50 @@ impl Compiler {
     /// rather than about a slot.
     pub(crate) fn declared_globals(&self) -> Option<String> {
         let scope = self.scope.as_ref()?;
-        let mut names: Vec<&str> = scope.globals.iter().map(String::as_str).collect();
-        names.sort_unstable();
-        Some(crate::list::join(&names))
+        Some(crate::levels::encode_declared(&self.bound_names(scope)))
+    }
+
+    /// The names `scope` bound to globals, sorted, each with the variable it
+    /// stands for.
+    pub(crate) fn bound_names(&self, scope: &Scope) -> Vec<(String, String)> {
+        let absolute =
+            |key: &str| crate::cmd_namespace::resolve("::", crate::cmd_namespace::store_key(key));
+        let mut bound: Vec<(String, String)> = scope
+            .globals
+            .iter()
+            .map(|name| {
+                (
+                    name.clone(),
+                    absolute(&crate::cmd_namespace::declared_key(self, name)),
+                )
+            })
+            .chain(
+                scope
+                    .aliases
+                    .iter()
+                    .map(|(name, target)| (name.clone(), absolute(target))),
+            )
+            .collect();
+        bound.sort_unstable();
+        bound
+    }
+
+    /// Record that the ops from `start` to `end` were lowered in the current
+    /// namespace.
+    pub(crate) fn note_namespace(&mut self, start: usize, end: usize) {
+        self.regions.push((start, end, self.ns.current.clone()));
+    }
+
+    /// Settle the regions of a finished chunk: none for one that is code of the
+    /// global namespace throughout. Otherwise the namespaces join the chunk's
+    /// names, so that two chunks alike but for them have identities of their own.
+    fn settle_regions(&mut self) {
+        if self.regions.iter().all(|(_, _, ns)| ns == "::") {
+            self.regions.clear();
+        }
+        for (_, _, ns) in &self.regions {
+            self.b.add_name(&format!("\u{0}ns:{ns}"));
+        }
     }
 
     // ── variables whose name the script computes ─────────────────────────
@@ -1912,6 +2001,7 @@ impl Compiler {
     fn is_upvar_alias(&self, name: &str) -> bool {
         match &self.scope {
             Some(scope) => scope.aliases.contains_key(name),
+            None if self.in_frame => self.top_aliases.contains_key(name),
             None => {
                 let key = crate::cmd_namespace::global_key(self, name);
                 self.top_aliases
@@ -1934,6 +2024,10 @@ impl Compiler {
             .and_then(|s| s.aliases.get(name))
             .cloned()
         {
+            let target = match self.projected {
+                true => crate::cmd_namespace::resolve("::", &target),
+                false => target,
+            };
             return Place::Global(self.b.add_name(&target));
         }
         // An `upvar` whose target only the running script knows binds the name
@@ -2043,6 +2137,12 @@ impl Compiler {
     pub(crate) fn is_const(&self, name: &str) -> bool {
         let global = |n: &str| {
             let at = match self.scope {
+                None if self.in_frame => match self.top_aliases.get(n) {
+                    Some(key) => key.clone(),
+                    None if n.starts_with("::") => n.to_string(),
+                    // A local of the frame, which is never in the table.
+                    None => return false,
+                },
                 None => crate::cmd_namespace::resolve(&self.ns.current, n),
                 Some(_) => n.to_string(),
             };

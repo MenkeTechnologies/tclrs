@@ -493,7 +493,7 @@ fn next_deadline(interp: &Shared, mask: i32) -> Option<Duration> {
 /// (`generic/tclTimer.c:1155-1163`).
 fn run_script(interp: &Shared, vm: &mut VM, script: &str) {
     crate::runtime::flush_globals(vm, interp);
-    let outcome = crate::runtime::run_source(interp, script);
+    let outcome = crate::runtime::run_source_at(interp, script, crate::levels::Site::root());
     crate::runtime::reseed_globals(vm, interp);
     if let Err(e) = outcome {
         // tclsh prints the message, the stack that produced it and then

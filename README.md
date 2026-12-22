@@ -689,7 +689,8 @@ flow does not cross one: `break`, `continue` and `return` belong to the script
 `tests/frame_differential.rs`.
 
 `apply {params body ?ns?} ?arg …?` runs a lambda as what it is — a procedure
-body with a frame of its own, its own locals, the same defaults and variadic
+body with a frame of its own, in the namespace the third element names, with its
+own locals, the same defaults and variadic
 `args` rules, and `return` returning from it. A wrong argument count is reported
 against `apply lambdaExpr`, because a lambda has no name to report. The lambda
 itself may be computed: the op writes it out as a `proc` under a name no Tcl name
@@ -703,6 +704,14 @@ reads and writes through. The level and the target may both be computed, and the
 target may be an array element. It resolves to one of three homes — a global at
 its index in the chunk's projection, a global whose computed name the chunk's
 table does not carry, or a frame slot by frame and slot index.
+
+A nested script, and a procedure defined in another chunk — a sourced library's,
+one an `eval` defined — run on a machine of their own, but not at a level of
+their own: `src/levels.rs` keeps the machines that are waiting, so a level counts
+through all of them. A sourced procedure's `upvar 1` and `uplevel 1` reach the
+local of the body that called it, a procedure called from an `eval` inside
+another sees the globals rather than that frame, and a script stands in the
+namespace of the code that ran it.
 
 A name the procedure running at that level never wrote has no slot the compiler
 could have assigned it, so the frame **grows one** when the link asks for it, and
@@ -725,6 +734,7 @@ what every name in the body is resolved against.
 | --- | --- |
 | `set v 1` | the interpreter variable `foo::v` |
 | `proc p {…} {…}` | a procedure registered as `foo::p` |
+| `proc ::bar::p {…} {…}` | a procedure registered as `bar::p`, whose body runs in `::bar` |
 | `p` | `::foo::p` if there is one, otherwise `::p` — `TclGetNamespaceForQualName`'s two-step search |
 | `variable v` inside a procedure | links the local name `v` to `::foo::v` |
 | `global v` inside a procedure | the root namespace's `v`, even when `::foo` has one |
@@ -928,7 +938,6 @@ value does. [`BUGS.md`](BUGS.md) is the ledger.
 | `namespace eval` inside a procedure body, where an unqualified name in its body would take a frame slot rather than the namespace's variable | `"namespace eval" inside a procedure is not supported yet: an unqualified name in its body would take a frame slot rather than the namespace's variable` |
 | `info` subcommands that need machinery this frontend has none of: `cmdcount`, `cmdtype`, `consts`, `constant`, `loaded` | `info cmdcount is not supported yet` |
 | `info library` — a raise rather than a refusal, carrying tclsh's own message for an interpreter with no script library, which this one permanently is | `no library has been specified for Tcl` |
-| A lambda naming an existing namespace other than `::`, written out or computed (one that does not exist is tclsh's `namespace "::ns" not found`) | `the namespace "::ns" of a lambda is not supported yet: this frontend has only "::"` |
 | `vwait` on more than one variable, and its `-timeout` / `-readable` / `-writable` / `-all` options | `"vwait" takes at most one variable name in this phase` |
 | `open \|command` — the pipeline form | `opening a command pipeline is not implemented in this frontend; …` |
 | A channel encoding `encoding names` does not list; `fconfigure -blocking 0`; `fconfigure -eofchar` and `-profile` when set; half-closing a read-write channel | `unknown encoding "iso2022-jp"` |

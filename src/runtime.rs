@@ -676,10 +676,16 @@ pub(crate) struct State {
     /// lookup per name at a chunk's entry and exit when it is not — see
     /// [`alias_global`].
     aliases: HashMap<String, String>,
-    /// The frame projections in effect, outermost first — see [`Projection`].
-    /// Empty except while a nested script is running against a procedure
-    /// activation's variables.
-    projections: Vec<Projection>,
+    /// The views in existence, outermost first — see [`View`]. Empty except
+    /// while a nested script is running against a procedure activation's
+    /// variables.
+    views: Vec<View>,
+    /// The view the running script's bare names are looked up in, by its
+    /// serial; `None` for a script that runs against `globals`. Kept in step
+    /// with the innermost run by [`crate::levels`].
+    pub(crate) view: Option<u64>,
+    /// Where the bare names of a run with [`NO_VIEW`] go: nowhere.
+    void: HashMap<String, Value>,
     cache: ChunkCache,
     /// Where the scripts of this interpreter write.
     output: Output,
@@ -707,30 +713,19 @@ pub(crate) struct State {
     pub(crate) oo: crate::oo::Oo,
 }
 
-/// One frame projection in progress: what a nested script running against a
-/// procedure activation's variables needs that the variable table cannot say.
+/// A procedure activation's variables, laid out as the table a nested script
+/// running in that activation addresses.
 ///
-/// Two things live here, for two questions the script asks.
-///
-/// A `::`-qualified name is the *interpreter's* variable, not the frame's, so it
-/// has to reach past the view the projection installed — [`State::root_global`]
-/// walks these outermost-first to find the table the view displaced.
-///
-/// `info locals` asked inside the script has to answer with the frame's names.
-/// The script is a chunk of its own, compiled at the script's own level, so its
-/// compiler has no scope to list; the frame it is projected into is only known
-/// here.
-struct Projection {
-    /// The variable table this projection displaced. The outermost one is the
-    /// interpreter's own, which is what makes the walk in [`State::root_global`]
-    /// terminate at the right table.
-    outer: HashMap<String, Value>,
-    /// The names the body declared `global`, which are in the view but are not
-    /// locals of the frame. Everything else the view holds is, which is what
-    /// [`State::frame_locals`] answers `info locals` with — read from the view
-    /// as it stands rather than from a snapshot, so a name the script itself
-    /// creates is listed the moment it exists.
-    declared: Vec<String>,
+/// A name the body bound to a global — `global`, `variable`, `upvar #0` — is
+/// not in the table: it is the *interpreter's* variable, and a copy of it here
+/// would miss what a procedure the script calls does to it. The script is
+/// compiled with those names standing for the variables they are bound to.
+pub(crate) struct View {
+    /// How the running code names this view; see [`crate::levels::Site::view`].
+    serial: u64,
+    table: HashMap<String, Value>,
+    /// The names the activation bound to globals, and which.
+    declared: crate::levels::Declared,
 }
 
 pub(crate) type Shared = Arc<Mutex<State>>;
@@ -771,7 +766,9 @@ impl Interp {
                 },
                 running: Vec::new(),
                 aliases: HashMap::new(),
-                projections: Vec::new(),
+                views: Vec::new(),
+                view: None,
+                void: HashMap::new(),
                 cache: ChunkCache::new(),
                 output,
                 depth: 0,
@@ -898,9 +895,19 @@ impl Default for Interp {
 }
 
 /// Compile `src` — reusing the cached chunk when the same text has been
-/// evaluated before — and run it against `shared`.
+/// evaluated before — and run it against `shared`, where the command that is
+/// waiting for it stands: its level, its variables and its namespace.
 pub(crate) fn run_source(shared: &Shared, src: &str) -> Result<Value, TclError> {
-    let compiled = {
+    run_source_at(shared, src, crate::levels::here())
+}
+
+/// [`run_source`] at a stated place in the call stack.
+pub(crate) fn run_source_at(
+    shared: &Shared,
+    src: &str,
+    site: crate::levels::Site,
+) -> Result<Value, TclError> {
+    {
         let mut state = shared.lock().expect("interpreter lock");
         // The limit counts nested evaluations, so the outermost script — the
         // one that is not nested in anything — does not spend a level, as it
@@ -911,13 +918,10 @@ pub(crate) fn run_source(shared: &Shared, src: &str) -> Result<Value, TclError> 
             ));
         }
         state.depth += 1;
-        // A script running inside a frame projection lowers a `::`-qualified
-        // name apart from a bare one, because there the two are different
-        // variables. See [`crate::compiler::Compiler::projected`].
-        let projected = state.projected();
-        let arrays = live_arrays(&state, src);
-        state.cache.compile_in(src, projected, &arrays)
-    };
+    }
+    let ns = site.ns.clone();
+    let run = crate::levels::enter(shared, site);
+    let compiled = compile_here(shared, src, &ns);
     // The depth is given back however this returns, including the compile
     // failure above, which is why it is not a `?` in the block.
     //
@@ -932,10 +936,25 @@ pub(crate) fn run_source(shared: &Shared, src: &str) -> Result<Value, TclError> 
         // next, so everything before the failure has already run and produced
         // its output — and if one of those commands failed, THAT is the error
         // reported, not the syntax error further down. See `run_prefix`.
-        Err(e) => run_prefix(shared, src, e),
+        Err(e) => run_prefix(shared, src, &ns, e),
     };
+    drop(run);
     shared.lock().expect("interpreter lock").depth -= 1;
     result
+}
+
+/// Compile `src` for the run just entered, whose namespace is `ns`.
+fn compile_here(shared: &Shared, src: &str, ns: &str) -> Result<Arc<Chunk>, TclError> {
+    let mut state = shared.lock().expect("interpreter lock");
+    // A script running inside a view lowers a `::`-qualified name apart from a
+    // bare one, because there the two are different variables. See
+    // [`crate::compiler::Compiler::projected`].
+    let projected = state.view.is_some();
+    let mut facts = live_arrays(&state, src);
+    if ns != "::" {
+        facts.push(format!("{}{ns}", crate::compiler::NS_MARK));
+    }
+    state.cache.compile_in(src, projected, &facts)
 }
 
 /// The variables in `table` that hold an array and that `src` mentions, sorted
@@ -947,11 +966,29 @@ pub(crate) fn run_source(shared: &Shared, src: &str) -> Result<Value, TclError> 
 /// one the script does touch by a literal name, which is the only kind the
 /// compiler lowers without a guard of its own.
 fn live_arrays(state: &State, src: &str) -> Vec<String> {
-    let mut names: Vec<String> = state
-        .globals
+    let view = state.current_view();
+    let held = view.map_or(&state.globals, |view| &view.table);
+    let mut names: Vec<String> = held
         .iter()
         .filter(|(name, value)| matches!(value, Value::Hash(_)) && src.contains(name.as_str()))
         .map(|(name, _)| name.clone())
+        // The names the frame bound to globals, with what they stand for.
+        .chain(
+            view.into_iter()
+                .flat_map(|view| &view.declared)
+                .filter(|(name, _)| src.contains(name.as_str()))
+                .flat_map(|(name, key)| {
+                    let array = matches!(
+                        state.globals.get(state.alias_of(key).as_ref()),
+                        Some(Value::Hash(_))
+                    );
+                    let bound = crate::list::join(&[name, key]);
+                    array
+                        .then(|| name.clone())
+                        .into_iter()
+                        .chain([format!("{}{bound}", crate::compiler::BOUND_MARK)])
+                }),
+        )
         // The global constants the text mentions, marked: see `Compiler::run`.
         .chain(
             state
@@ -990,7 +1027,7 @@ fn live_arrays(state: &State, src: &str) -> Vec<String> {
 /// `missing close-brace` at the line the failing command STARTS on. A lowering
 /// failure (the parse succeeded, the compile did not) has no prefix and is
 /// returned unchanged.
-fn run_prefix(shared: &Shared, src: &str, err: TclError) -> Result<Value, TclError> {
+fn run_prefix(shared: &Shared, src: &str, ns: &str, err: TclError) -> Result<Value, TclError> {
     let Some((end, line, _)) = crate::parser::valid_prefix(src) else {
         return Err(err);
     };
@@ -1001,12 +1038,7 @@ fn run_prefix(shared: &Shared, src: &str, err: TclError) -> Result<Value, TclErr
     if end == 0 {
         return Err(err);
     }
-    let compiled = {
-        let mut state = shared.lock().expect("interpreter lock");
-        let projected = state.projected();
-        let arrays = live_arrays(&state, &src[..end]);
-        state.cache.compile_in(&src[..end], projected, &arrays)
-    };
+    let compiled = compile_here(shared, &src[..end], ns);
     // The prefix parsed, so it can only fail while running — and a command
     // that failed did so BEFORE the text the syntax error is in was reached,
     // which is the error the reference interpreter reports.
@@ -1034,6 +1066,7 @@ pub(crate) fn call_in_chunk(
     shared: &Shared,
     chunk: &Arc<Chunk>,
     entry: usize,
+    projected: bool,
     actuals: Vec<Value>,
 ) -> Result<Value, TclError> {
     {
@@ -1045,7 +1078,17 @@ pub(crate) fn call_in_chunk(
         }
         state.depth += 1;
     }
+    // The activation counts from the level of the command that calls it, and
+    // its globals are the interpreter's whatever that command's names mean.
+    let site = crate::levels::Site {
+        level: crate::levels::caller_level(),
+        view: projected.then_some(NO_VIEW),
+        ns: "::".to_string(),
+        frame: false,
+    };
+    let run = crate::levels::enter(shared, site);
     let result = Machine::start(shared, Arc::clone(chunk), Some((entry, actuals)));
+    drop(run);
     shared.lock().expect("interpreter lock").depth -= 1;
     // This is a procedure-call boundary, and a `return` spends one level
     // crossing it: `return -code break` written in a procedure is code 2 to
@@ -1191,23 +1234,7 @@ fn seed(chunk: &Chunk, shared: &Shared) -> Vec<Value> {
     // rather than after.
     let mut values: Vec<Value> = {
         let state = shared.lock().expect("interpreter lock");
-        chunk
-            .names
-            .iter()
-            .map(|name| {
-                let key = state.alias_of(name);
-                // A name a projection cannot answer — the interpreter's, said so
-                // by the `::` the chunk kept, or a namespace's, which no frame
-                // slot can be named. Outside a projection the two paths reach
-                // the same table.
-                let value = if crate::cmd_namespace::is_namespaced(name) {
-                    state.root_global(&key)
-                } else {
-                    state.globals.get(key.as_ref())
-                };
-                value.cloned().unwrap_or(Value::Undef)
-            })
-            .collect()
+        chunk.names.iter().map(|name| state.held(name)).collect()
     };
     traced.blank_reads(&mut values);
     values
@@ -1251,46 +1278,13 @@ fn write_back(
         if name.starts_with('\u{0}') {
             continue;
         }
-        // An aliased name is not its own variable: `upvar` outside a procedure
-        // made it another spelling of one, and the write goes where that one is.
-        // `alias_of` also strips the `::` a chunk keeps on an explicitly
-        // qualified name, which the table does not carry, so it is consulted for
-        // every such name whether or not any alias exists.
-        // The write of a namespace variable goes past whatever projection is in
-        // effect, to the same table [`seed`] read it from.
-        let past = crate::cmd_namespace::is_namespaced(name);
-        let aliased = (!state.aliases.is_empty()
-            || name.starts_with("::")
-            || name.starts_with(crate::oo::METHOD_NS_KEY))
-        .then(|| state.alias_of(name).into_owned());
-        let name: &str = aliased.as_deref().unwrap_or(name);
+        let (table, key) = state.table_of(name);
         // A method's variable whose object is gone has nowhere to go.
-        if name.starts_with('\u{0}') {
+        if key.starts_with('\u{0}') {
             continue;
         }
         let value = globals.get(slot).unwrap_or(&Value::Undef);
         let watched = traced.at(slot);
-        if past && state.projected() {
-            match value {
-                Value::Undef if watched.reads || boundary == Boundary::Sync => {}
-                Value::Undef => {
-                    if state.root_global(name).is_some() {
-                        state.set_root_global(name, None);
-                        if watched.unsets {
-                            fired.push((name.to_string(), TraceOp::Unset));
-                        }
-                    }
-                }
-                value => {
-                    let changed = state.root_global(name) != Some(value);
-                    state.set_root_global(name, Some(value.clone()));
-                    if changed && watched.writes {
-                        fired.push((name.to_string(), TraceOp::Write));
-                    }
-                }
-            }
-            continue;
-        }
         match value {
             // A slot [`TracedIn::blank_reads`] emptied so that reads of it
             // would reach the hook is not an `unset`, and neither is a slot a
@@ -1298,8 +1292,12 @@ fn write_back(
             // interpreter's copy stands in both cases.
             Value::Undef if watched.reads || boundary == Boundary::Sync => {}
             Value::Undef => {
-                if state.globals.remove(name).is_some() && watched.unsets {
-                    fired.push((name.to_string(), TraceOp::Unset));
+                if table.contains_key(key.as_ref()) {
+                    let key = key.into_owned();
+                    state.table_named(name).remove(&key);
+                    if watched.unsets {
+                        fired.push((key, TraceOp::Unset));
+                    }
                 }
             }
             value => {
@@ -1320,11 +1318,12 @@ fn write_back(
                 // interleaved and by their fastest run because this machine
                 // carries a heavy and varying load; an absolute figure from it
                 // means nothing on its own.
-                if state.globals.get(name) != Some(value) {
-                    state.globals.insert(name.to_string(), value.clone());
+                if table.get(key.as_ref()) != Some(value) {
+                    let key = key.into_owned();
                     if watched.writes {
-                        fired.push((name.to_string(), TraceOp::Write));
+                        fired.push((key.clone(), TraceOp::Write));
                     }
+                    state.table_named(name).insert(key, value.clone());
                 }
             }
         }
@@ -1336,15 +1335,10 @@ fn write_back(
     // trace is registered against a name the chunk *names*, and these are
     // exactly the names it does not.
     for (offset, name) in overflow_names(chunk, globals).iter().enumerate() {
-        let value = globals.get(overflow_value_index(chunk, offset));
-        match value {
-            Some(Value::Undef) | None if boundary == Boundary::End => {
-                state.globals.remove(name);
-            }
+        match globals.get(overflow_value_index(chunk, offset)) {
+            Some(Value::Undef) | None if boundary == Boundary::End => state.store(name, None),
             Some(Value::Undef) | None => {}
-            Some(value) => {
-                state.globals.insert(name.clone(), value.clone());
-            }
+            Some(value) => state.store(name, Some(value)),
         }
     }
     fired
@@ -1380,14 +1374,13 @@ fn overflow_value_index(chunk: &Chunk, offset: usize) -> usize {
 /// when the command runs, so the name it names is too. See [`crate::cmd_subst`].
 pub(crate) fn read_global(interp: &Shared, name: &str) -> Option<Value> {
     let state = interp.lock().expect("interpreter lock");
-    let key = state.alias_of(name);
-    // A namespace variable is not a frame's, so a projection in effect does not
-    // answer for it — the same rule [`seed`] applies to a chunk's names. Outside
-    // one both reach the same table.
-    if crate::cmd_namespace::is_namespaced(name) {
-        return state.root_global(&key).cloned();
+    let bound = state
+        .current_view()
+        .and_then(|view| view.declared.get(name));
+    match state.held(bound.map_or(name, String::as_str)) {
+        Value::Undef => None,
+        value => Some(value),
     }
-    state.globals.get(key.as_ref()).cloned()
 }
 
 impl State {
@@ -1395,7 +1388,7 @@ impl State {
     /// every alias this frontend makes — a chain would need `upvar` to an alias,
     /// which registers the target it resolved to — and a bounded walk is what
     /// keeps a cycle from being a hang.
-    fn alias_of<'a>(&'a self, name: &'a str) -> Cow<'a, str> {
+    pub(crate) fn alias_of<'a>(&'a self, name: &'a str) -> Cow<'a, str> {
         // A chunk spells an explicitly `::`-qualified name with its prefix, so
         // that a frame projection can tell `$::g` from `$g`
         // (`crate::cmd_namespace::chunk_key`). The variable table knows only the
@@ -1419,54 +1412,139 @@ impl State {
     }
 }
 
+/// The view of a run entered at a procedure body whose chunk was compiled for a
+/// view of its own. That chunk spells the interpreter's variables with their
+/// `::`, and its bare names are the locals of a frame that is not this run's.
+pub(crate) const NO_VIEW: u64 = 0;
+
 impl State {
-    /// Whether a nested script compiled now would run inside a frame projection.
-    /// The compiler needs it to key a `::`-qualified name apart from a bare one;
-    /// see [`crate::compiler::Compiler::projected`].
-    pub(crate) fn projected(&self) -> bool {
-        !self.projections.is_empty()
+    fn current_view(&self) -> Option<&View> {
+        let serial = self.view?;
+        self.views.iter().rev().find(|view| view.serial == serial)
     }
 
-    /// The interpreter's own value for the variable `key`, reached past whatever
-    /// frame projections are in effect.
-    ///
-    /// `::g` names the root namespace's variable wherever it is written, so a
-    /// projection must not answer it from the frame's view. Projections nest, and
-    /// each one displaced the table the one outside it installed, so the
-    /// interpreter's own table is the *outermost* one — and the table in
-    /// `globals` when nothing is projected.
-    fn root_global(&self, key: &str) -> Option<&Value> {
-        match self.projections.first() {
-            Some(p) => p.outer.get(key),
-            None => self.globals.get(key),
+    /// The table that holds the variable a chunk spells `name`, and the key it
+    /// has there. A bare name in a view is the view's; everything else — a name
+    /// said to be the interpreter's by its `::`, or any name outside a view —
+    /// is in `globals`, past whatever views exist.
+    fn table_of<'a>(&'a self, name: &'a str) -> (&'a HashMap<String, Value>, Cow<'a, str>) {
+        if self.view.is_none() || crate::cmd_namespace::is_namespaced(name) {
+            return (&self.globals, self.alias_of(name));
+        }
+        let table = self.current_view().map_or(&self.void, |view| &view.table);
+        (table, Cow::Borrowed(name))
+    }
+
+    /// The table [`State::table_of`] names, to change.
+    fn table_named(&mut self, name: &str) -> &mut HashMap<String, Value> {
+        let Some(serial) = self
+            .view
+            .filter(|_| !crate::cmd_namespace::is_namespaced(name))
+        else {
+            return &mut self.globals;
+        };
+        match self.views.iter_mut().rev().find(|v| v.serial == serial) {
+            Some(view) => &mut view.table,
+            None => {
+                self.void.clear();
+                &mut self.void
+            }
         }
     }
 
-    /// Store the interpreter's value for `key` past the projections in effect,
-    /// the write matching [`State::root_global`]'s read. `None` removes it.
-    fn set_root_global(&mut self, key: &str, value: Option<Value>) {
-        let table = match self.projections.first_mut() {
-            Some(p) => &mut p.outer,
-            None => &mut self.globals,
-        };
+    /// What the variable a chunk spells `name` holds, `Undef` when it is unset.
+    /// A name [`crate::levels::Outer`] made is a variable of a run further out.
+    fn held(&self, name: &str) -> Value {
+        use crate::levels::Outer;
+        if name.starts_with('\u{0}') {
+            return match Outer::parse(name) {
+                Some(Outer::Slot(run, frame, slot)) => {
+                    crate::levels::with_slot(run, frame, slot, |cell| cell.clone())
+                        .unwrap_or(Value::Undef)
+                }
+                Some(Outer::View(serial, name)) => self
+                    .views
+                    .iter()
+                    .find(|view| view.serial == serial)
+                    .and_then(|view| view.table.get(&name).cloned())
+                    .unwrap_or(Value::Undef),
+                None => Value::Undef,
+            };
+        }
+        let (table, key) = self.table_of(name);
+        table.get(key.as_ref()).cloned().unwrap_or(Value::Undef)
+    }
+
+    /// Store what [`State::held`] reads; `None` unsets.
+    fn store(&mut self, name: &str, value: Option<&Value>) {
+        use crate::levels::Outer;
+        if name.starts_with('\u{0}') {
+            match Outer::parse(name) {
+                Some(Outer::Slot(run, frame, slot)) => {
+                    crate::levels::with_slot(run, frame, slot, |cell| {
+                        *cell = value.cloned().unwrap_or(Value::Undef);
+                    });
+                }
+                Some(Outer::View(serial, name)) => {
+                    if let Some(view) = self.views.iter_mut().find(|v| v.serial == serial) {
+                        match value {
+                            Some(value) => view.table.insert(name, value.clone()),
+                            None => view.table.remove(&name),
+                        };
+                    }
+                }
+                None => {}
+            }
+            return;
+        }
+        let key = self.table_of(name).1.into_owned();
+        let table = self.table_named(name);
         match value {
-            Some(v) => table.insert(key.to_string(), v),
-            None => table.remove(key),
+            Some(value) => table.insert(key, value.clone()),
+            None => table.remove(&key),
         };
     }
 
-    /// What separates the frame's locals from the rest of the variables visible
-    /// to a nested script, or `None` when no projection is in effect.
+    /// The names the frame a nested script runs in bound to globals, each with
+    /// the variable it stands for, or `None` for a script that is in no frame.
     ///
     /// The script is a chunk of its own, compiled at the script's own level,
     /// where the compiler has no scope to list — so `info locals` cannot be
-    /// answered from the lowering the way a body's is. It is answered from the
-    /// projection instead: while one is in effect the visible variables *are*
-    /// the frame's, so all of them are its locals except the ones the body
-    /// declared `global`. At the script's own level there is no projection and
-    /// no local, and the answer is empty, as tclsh's is.
-    pub(crate) fn frame_declared(&self) -> Option<Vec<String>> {
-        self.projections.last().map(|p| p.declared.clone())
+    /// answered from the lowering the way a body's is. The view holds the
+    /// frame's locals and these are the rest of what the frame can see.
+    pub(crate) fn frame_declared(&self) -> Option<&crate::levels::Declared> {
+        self.current_view().map(|view| &view.declared)
+    }
+
+    /// The global the view `serial` binds `name` to, if it binds it.
+    pub(crate) fn bound_in(&self, serial: u64, name: &str) -> Option<String> {
+        let view = self.views.iter().find(|view| view.serial == serial)?;
+        view.declared.get(name).cloned()
+    }
+
+    /// Bind `name` in the current view to the global `key`. Answers false when
+    /// no view is current; refuses a name that is already a local there.
+    pub(crate) fn bind_in_view(&mut self, name: &str, key: &str) -> Result<bool, String> {
+        let Some(serial) = self.view else {
+            return Ok(false);
+        };
+        let Some(view) = self.views.iter_mut().find(|v| v.serial == serial) else {
+            return Ok(false);
+        };
+        if view.table.contains_key(name) {
+            return Err(format!("variable \"{name}\" already exists"));
+        }
+        view.declared.insert(name.to_string(), key.to_string());
+        Ok(true)
+    }
+}
+
+/// The name of the global at `index` of the running chunk's slot vector, as the
+/// chunk spells it: one of its own names, or one interned past them.
+pub(crate) fn global_name(vm: &VM, index: usize) -> Option<String> {
+    match index.checked_sub(vm.chunk.names.len() + 1) {
+        None => vm.chunk.names.get(index).cloned(),
+        Some(offset) => overflow_names(&vm.chunk, &vm.globals).get(offset).cloned(),
     }
 }
 
@@ -1524,13 +1602,7 @@ pub(crate) fn intern_overflow(interp: &Shared, vm: &mut VM, key: &str) -> Result
             .map(|n| Value::Str(Arc::new(n.clone())))
             .collect(),
     );
-    vm.globals[value_at] = interp
-        .lock()
-        .expect("interpreter lock")
-        .globals
-        .get(key)
-        .cloned()
-        .unwrap_or(Value::Undef);
+    vm.globals[value_at] = interp.lock().expect("interpreter lock").held(key);
     index_of(value_at)
 }
 
@@ -1559,7 +1631,7 @@ fn reproject(chunk: &Chunk, shared: &Shared, old: &[Value]) -> Vec<Value> {
     );
     let state = shared.lock().expect("interpreter lock");
     for (offset, name) in names.iter().enumerate() {
-        values[base + 1 + offset] = state.globals.get(name).cloned().unwrap_or(Value::Undef);
+        values[base + 1 + offset] = state.held(name);
     }
     values
 }
@@ -2536,7 +2608,7 @@ fn info_consts_op(interp: &Shared, vm: &mut VM, id: u16) {
 /// with only what is known without it.
 fn info_frame_op(interp: &Shared, vm: &mut VM, arg: u8) -> Result<(), TclError> {
     let scripts = interp.lock().expect("interpreter lock").running.len() as i64;
-    let activations = current_level(vm);
+    let activations = levels(vm).len() as i64;
     let count = scripts + activations;
     if arg == 0 {
         vm.push(Value::Int(count));
@@ -2681,13 +2753,14 @@ fn info_names_op(interp: &Shared, vm: &mut VM, which: u8) -> Result<(), TclError
         // the interpreter's table, and `eval {set v 1; info locals}` has to list
         // it.
         crate::cmd_info::FRAME_LOCALS => {
-            let declared = interp.lock().expect("interpreter lock").frame_declared();
-            match declared {
-                None => Vec::new(),
-                Some(declared) => global_names_of(interp, vm)
-                    .into_iter()
-                    .filter(|n| !declared.iter().any(|d| d == n))
-                    .collect(),
+            let framed = interp
+                .lock()
+                .expect("interpreter lock")
+                .frame_declared()
+                .is_some();
+            match framed {
+                false => Vec::new(),
+                true => visible_names_of(interp, vm),
             }
         }
         // The candidates the compiler pushed, kept where the variable each names
@@ -2725,7 +2798,13 @@ fn info_names_op(interp: &Shared, vm: &mut VM, which: u8) -> Result<(), TclError
         // interpreter's table, which holds what the host set and what an earlier
         // evaluation left, and the running chunk's slot vector, which holds what
         // this one has assigned and not yet written back.
-        _ => global_names_of(interp, vm),
+        _ => {
+            let mut names = visible_names_of(interp, vm);
+            if let Some(bound) = interp.lock().expect("interpreter lock").frame_declared() {
+                names.extend(bound.keys().cloned());
+            }
+            names
+        }
     };
     // A pattern that names a namespace is matched — and answered — in fully
     // qualified form: `info vars n::*` is `::n::x` in tclsh, where a pattern
@@ -2786,10 +2865,7 @@ pub(crate) fn at_global<T, E>(
     vm: &mut VM,
     body: impl FnOnce(&Shared) -> Result<T, E>,
 ) -> Result<T, E> {
-    flush(&vm.chunk, interp, &vm.globals);
-    let result = body(interp);
-    vm.globals = reproject(&vm.chunk, interp, &vm.globals);
-    result
+    with_written_back(interp, vm, body)
 }
 
 /// The `eval` command: concatenate the arguments and run the result as a
@@ -2813,10 +2889,7 @@ fn eval_op(interp: &Shared, vm: &mut VM, argc: u8) -> Result<(), TclError> {
         crate::cmd_list::concat(&args)
     };
 
-    flush(&vm.chunk, interp, &vm.globals);
-    let result = run_source(interp, &src);
-    let globals = reproject(&vm.chunk, interp, &vm.globals);
-    vm.globals = globals;
+    let result = with_written_back(interp, vm, |interp| run_source(interp, &src));
     vm.push(result?);
     Ok(())
 }
@@ -2863,6 +2936,7 @@ fn uplevel_op(interp: &Shared, vm: &mut VM, argc: u8) -> Result<(), TclError> {
     // follow it, so `uplevel 1` is `wrong # args` and `uplevel 5 {…}` past the
     // stack is `bad level "5"`.
     let current = current_level(vm);
+    let absolute = args.first().is_some_and(|w| w.starts_with('#'));
     let (target, is_level) =
         crate::cmd_scope::resolve_level(args.first().map(String::as_str), current)?;
     if is_level {
@@ -2875,22 +2949,94 @@ fn uplevel_op(interp: &Shared, vm: &mut VM, argc: u8) -> Result<(), TclError> {
     }
     let src = script_of(args);
 
-    // `#0` is the global level, which is not a procedure activation.
-    if target == 0 {
-        flush(&vm.chunk, interp, &vm.globals);
-        let result = run_source(interp, &src);
-        vm.globals = seed(&vm.chunk, interp);
-        vm.push(result?);
-        return Ok(());
+    let run = |interp: &Shared| run_source(interp, &src);
+    let result = if target == current {
+        // The innermost activation, or the script's own top level.
+        match levels(vm).first() {
+            Some(&up) => in_frame(interp, vm, up, &declared, run),
+            None => with_written_back(interp, vm, run),
+        }
+    } else {
+        at_level(interp, vm, target, absolute, run)
+    };
+    vm.push(result?);
+    Ok(())
+}
+
+/// Run `body` where the call frame at `target`, a level further out than the
+/// running one, stands. `absolute` says the level was written `#0`, which is
+/// the global frame rather than whatever namespace the caller's code is in.
+fn at_level<T>(
+    interp: &Shared,
+    vm: &mut VM,
+    target: i64,
+    absolute: bool,
+    body: impl FnOnce(&Shared) -> Result<T, TclError>,
+) -> Result<T, TclError> {
+    use crate::levels::{Holder, Site};
+    if target == 0 && absolute {
+        return with_written_back(interp, vm, |interp| {
+            let _run = crate::levels::enter(interp, Site::root());
+            body(interp)
+        });
     }
-    let ups = levels(vm);
-    let Some(&up) = usize::try_from(current - target)
-        .ok()
-        .and_then(|out| ups.get(out))
-    else {
+    if target > crate::levels::base() {
+        let ups = levels(vm);
+        let up = usize::try_from(current_level(vm) - target)
+            .ok()
+            .and_then(|out| ups.get(out).copied());
+        return match up {
+            Some(up) => {
+                let declared = vm
+                    .frames
+                    .len()
+                    .checked_sub(up + 1)
+                    .and_then(|frame| crate::cmd_scope::frame_slots(vm, frame))
+                    .map(|body| body.declared)
+                    .unwrap_or_default();
+                in_frame_with(interp, vm, up, declared, body)
+            }
+            None => Err(TclError::plain(format!("bad level \"{target}\""))),
+        };
+    }
+    let Some(holder) = crate::levels::holder(vm, target) else {
         return Err(TclError::plain(format!("bad level \"{target}\"")));
     };
-    run_in_frame(interp, vm, &src, up, &declared)
+    with_written_back(interp, vm, |interp| match holder {
+        Holder::Namespace(ns) => {
+            let site = Site {
+                level: target,
+                ns,
+                ..Site::root()
+            };
+            let _run = crate::levels::enter(interp, site);
+            body(interp)
+        }
+        Holder::View(view, ns) => {
+            let site = Site {
+                level: target,
+                view: Some(view),
+                ns,
+                frame: false,
+            };
+            let _run = crate::levels::enter(interp, site);
+            body(interp)
+        }
+        Holder::Frame { run, frame } => crate::levels::as_run(interp, run, || {
+            // SAFETY: the run is waiting on this one, and the only reference to
+            // its VM while the script runs is this one.
+            let outer = unsafe { crate::levels::waiting_vm(run) };
+            // What the runs in between wrote is in the tables, not in the slots
+            // this VM left behind; what the script writes has to reach them.
+            reseed_globals(outer, interp);
+            let bound = crate::cmd_scope::frame_slots(outer, frame)
+                .map(|body| body.declared)
+                .unwrap_or_default();
+            let out = in_view(interp, outer, frame, bound, target, body);
+            flush(&outer.chunk, interp, &outer.globals);
+            out
+        }),
+    })
 }
 
 /// The `up` distances of the frames that are Tcl levels, innermost first.
@@ -2960,111 +3106,188 @@ pub(crate) fn in_frame<T>(
     declared: &str,
     body: impl FnOnce(&Shared) -> Result<T, TclError>,
 ) -> Result<T, TclError> {
-    let names: Vec<String> = vm.slot_names_at(up).to_vec();
-    let frame = match vm.frames.len().checked_sub(up + 1) {
-        // A frame with no name for its slots — the base frame, a scope frame, or
-        // one materialized after a JIT side exit — cannot be projected, so the
-        // script runs against the globals, as an ordinary `eval` does.
-        //
-        // A *procedure activation* whose body happens to declare no local at all
-        // is projected like any other, with a view that starts empty. It used to
-        // keep the interpreter's table instead, because a `::`-qualified read
-        // inside the script had no other way to reach the interpreter's
-        // variable; that is now a name of its own
-        // (`crate::cmd_namespace::chunk_key`), so the exception is gone — and
-        // with it what the exception cost. A script in such a frame was writing
-        // the *global* whenever one already wore the name it meant to make a
-        // local of: `set g 3; proc p {} {eval {set g 99}}` left `::g` at 99,
-        // where tclsh leaves 3 and makes a local.
-        Some(index) if names.is_empty() && vm.frames[index].entry_ip.is_none() => {
-            flush(&vm.chunk, interp, &vm.globals);
-            let result = body(interp);
-            vm.globals = seed(&vm.chunk, interp);
-            return result;
-        }
-        Some(index) => index,
-        None => return Err(TclError::plain("bad level".to_string())),
+    in_frame_with(
+        interp,
+        vm,
+        up,
+        crate::levels::decode_declared(declared),
+        body,
+    )
+}
+
+fn in_frame_with<T>(
+    interp: &Shared,
+    vm: &mut VM,
+    up: usize,
+    declared: crate::levels::Declared,
+    body: impl FnOnce(&Shared) -> Result<T, TclError>,
+) -> Result<T, TclError> {
+    let Some(frame) = vm.frames.len().checked_sub(up + 1) else {
+        return Err(TclError::plain("bad level".to_string()));
     };
-    let declared = crate::list::split(declared).unwrap_or_default();
-
-    // The enclosing chunk's globals are the authority for a declared name, so
-    // they go into the table before anything is read out of it.
-    flush(&vm.chunk, interp, &vm.globals);
-    let outer = std::mem::take(&mut interp.lock().expect("interpreter lock").globals);
-
-    let mut view: HashMap<String, Value> = HashMap::new();
-    for name in &declared {
-        if let Some(v) = outer.get(name) {
-            view.insert(name.clone(), v.clone());
-        }
+    // A frame that is no procedure activation — the base frame, a scope frame,
+    // or one materialized after a JIT side exit — has no variables of its own,
+    // so the script runs where the command stands, as an ordinary `eval` does.
+    if vm.frames[frame].entry_ip.is_none() {
+        return with_written_back(interp, vm, body);
     }
-    for (slot, name) in names.iter().enumerate() {
-        if name.is_empty() {
+    let level = crate::levels::base()
+        + vm.frames[..=frame]
+            .iter()
+            .filter(|f| f.entry_ip.is_some())
+            .count() as i64;
+    // The enclosing chunk's globals are the authority for a bound name, so they
+    // go into the table before anything is read out of it.
+    flush_globals(vm, interp);
+    let out = in_view(interp, vm, frame, declared, level, body);
+    // The slots were written after the globals were taken up again, and a
+    // global may have been written through a link; both are in place.
+    out
+}
+
+/// Run `body` against the variables of `vm.frames[frame]`, whose level is
+/// `level`. `vm`'s globals are the interpreter's on the way in and are taken up
+/// again on the way out.
+fn in_view<T>(
+    interp: &Shared,
+    vm: &mut VM,
+    frame: usize,
+    mut declared: crate::levels::Declared,
+    level: i64,
+    body: impl FnOnce(&Shared) -> Result<T, TclError>,
+) -> Result<T, TclError> {
+    use crate::cmd_scope::{Home, Link};
+    let slots = crate::cmd_scope::frame_slots(vm, frame)
+        .map(|body| body.names)
+        .unwrap_or_default();
+    let grown = crate::cmd_scope::runtime_names(vm, frame);
+    let in_grown: Vec<(String, u16)> = grown
+        .iter()
+        .filter_map(|name| {
+            Some((
+                name.clone(),
+                crate::cmd_scope::runtime_slot(vm, frame, name)?,
+            ))
+        })
+        .collect();
+
+    let mut table: HashMap<String, Value> = HashMap::new();
+    // The names `upvar` bound to something that is not a global: the view holds
+    // what the link reads, and the link is written when the script is over.
+    let mut linked: Vec<(String, Link, Value)> = Vec::new();
+    for (name, slot) in slots.iter().chain(&in_grown) {
+        let value = vm.frames[frame]
+            .slots
+            .get(usize::from(*slot))
+            .cloned()
+            .unwrap_or(Value::Undef);
+        let Some(link) = Link::decode(&value) else {
+            if value != Value::Undef {
+                table.insert(name.clone(), value);
+            }
+            continue;
+        };
+        if let (Home::Global(index), None) = (link.home, &link.elem) {
+            let spelled = global_name(vm, usize::from(index)).unwrap_or_default();
+            let bare = interp.lock().expect("interpreter lock").view.is_some()
+                && !crate::cmd_namespace::is_namespaced(&spelled);
+            if !spelled.starts_with('\u{0}') && !bare {
+                declared.insert(
+                    name.clone(),
+                    crate::cmd_namespace::resolve("::", crate::cmd_namespace::store_key(&spelled)),
+                );
+                continue;
+            }
+        }
+        let value = crate::cmd_scope::read_link(vm, &link)
+            .cloned()
+            .unwrap_or(Value::Undef);
+        if value != Value::Undef {
+            table.insert(name.clone(), value.clone());
+        }
+        linked.push((name.clone(), link, value));
+    }
+
+    let serial = crate::levels::serial();
+    let bound: Vec<String> = declared.keys().cloned().collect();
+    interp.lock().expect("interpreter lock").views.push(View {
+        serial,
+        table,
+        declared,
+    });
+    let site = crate::levels::Site {
+        level,
+        view: Some(serial),
+        ns: crate::levels::namespace_at(vm, frame),
+        frame: false,
+    };
+    crate::levels::suspend(vm);
+    let run = crate::levels::enter(interp, site);
+    let mut result = body(interp);
+    drop(run);
+    crate::levels::resume();
+    let view = {
+        let mut state = interp.lock().expect("interpreter lock");
+        let at = state
+            .views
+            .iter()
+            .rposition(|view| view.serial == serial)
+            .expect("the view was pushed");
+        state.views.remove(at)
+    };
+    vm.globals = reproject(&vm.chunk, interp, &vm.globals);
+
+    for (name, slot) in &slots {
+        if bound.contains(name) || linked.iter().any(|(n, _, _)| n == name) {
             continue;
         }
-        match vm.frames[frame].slots.get(slot) {
-            Some(v) if *v != Value::Undef => {
-                view.insert(name.clone(), v.clone());
-            }
-            // An unset local is absent rather than empty, so a read of it in the
-            // nested script refuses exactly as it would in the body.
-            _ => {
-                view.remove(name);
-            }
-        }
-    }
-    // The locals this activation grew after it was compiled — a name an earlier
-    // script in the same frame assigned that the body itself never mentions.
-    // They are as much this frame's variables as its slots are, so the script
-    // sees them by the same rule.
-    for (name, value) in crate::cmd_scope::runtime_locals(vm, frame) {
-        view.insert(name, value);
-    }
-    {
-        let mut state = interp.lock().expect("interpreter lock");
-        state.globals = view;
-        // The displaced table goes with the projection rather than staying a
-        // local of this function: a `::`-qualified name inside the script names
-        // a variable *in it*, and the only way there is through the interpreter.
-        state.projections.push(Projection {
-            outer,
-            declared: declared.clone(),
-        });
-    }
-
-    let result = body(interp);
-
-    let (after, mut outer) = {
-        let mut state = interp.lock().expect("interpreter lock");
-        let parked = state.projections.pop().expect("projection was pushed");
-        let after = std::mem::take(&mut state.globals);
-        (after, parked.outer)
-    };
-    for (slot, name) in names.iter().enumerate() {
-        if name.is_empty() {
+        // The script bound a name the body holds in a slot — `eval {global g}`
+        // before the body's own `$g`. The compiled body reads the slot, which
+        // cannot stand for a global.
+        if view.declared.contains_key(name) && result.is_ok() {
+            result = Err(TclError::plain(format!(
+                "binding \"{name}\" from a nested script is not supported yet: the procedure \
+                 body names it as a local"
+            )));
             continue;
         }
-        let value = after.get(name).cloned().unwrap_or(Value::Undef);
+        let slot = usize::from(*slot);
         let slots = &mut vm.frames[frame].slots;
         if slot >= slots.len() {
             slots.resize(slot + 1, Value::Undef);
         }
-        slots[slot] = value;
+        slots[slot] = view.table.get(name).cloned().unwrap_or(Value::Undef);
+    }
+    for (name, link, before) in &linked {
+        let after = view.table.get(name).cloned().unwrap_or(Value::Undef);
+        if after == *before {
+            continue;
+        }
+        if let Some(cell) = crate::cmd_scope::write_link(vm, link) {
+            *cell = after;
+        }
     }
     // A name the script left behind that is neither one of the body's slots nor
-    // one of the globals it declared is a *new* local of this activation, which
-    // is what `set` inside an `eval` makes in tclsh.
-    harvest_locals(vm, frame, &after, |name| {
-        !names.iter().any(|n| n == name) && !declared.iter().any(|n| n == name)
+    // bound to a global is a *new* local of this activation, which is what `set`
+    // inside an `eval` makes in tclsh.
+    harvest_locals(vm, frame, &view.table, |name| {
+        !slots.iter().any(|(n, _)| n == name) && !linked.iter().any(|(n, _, _)| n == name)
     });
-    for name in &declared {
-        match after.get(name) {
-            Some(v) => outer.insert(name.clone(), v.clone()),
-            None => outer.remove(name),
-        };
+    // And one it bound to a global stays bound, as a link in a slot of its own.
+    for (name, key) in &view.declared {
+        if bound.contains(name) || slots.iter().any(|(n, _)| n == name) {
+            continue;
+        }
+        if let Ok(index) = crate::cmd_scope::global_home(interp, vm, key) {
+            if let Some(slot) = crate::cmd_scope::runtime_slot_alloc(vm, frame, name) {
+                let link = Link {
+                    home: Home::Global(index),
+                    elem: None,
+                };
+                vm.frames[frame].slots[usize::from(slot)] = link.encode();
+            }
+        }
     }
-    interp.lock().expect("interpreter lock").globals = outer;
-    vm.globals = seed(&vm.chunk, interp);
     result
 }
 
@@ -3085,7 +3308,17 @@ fn harvest_locals(
     after: &HashMap<String, Value>,
     grew: impl Fn(&str) -> bool,
 ) -> Vec<String> {
-    let known = crate::cmd_scope::runtime_names(vm, frame);
+    // A name bound through a link keeps its descriptor; its value went where the
+    // link points.
+    let known: Vec<String> = crate::cmd_scope::runtime_names(vm, frame)
+        .into_iter()
+        .filter(|name| {
+            crate::cmd_scope::runtime_slot(vm, frame, name)
+                .and_then(|slot| vm.frames[frame].slots.get(usize::from(slot)))
+                .and_then(crate::cmd_scope::Link::decode)
+                .is_none()
+        })
+        .collect();
     let mut fresh: Vec<String> = after
         .keys()
         .filter(|name| !known.iter().any(|n| n == *name) && grew(name))
@@ -3119,12 +3352,11 @@ fn apply_op(interp: &Shared, vm: &mut VM, argc: u8) -> Result<(), TclError> {
     let lambda = args.remove(0);
 
     let parts = crate::list::split(&lambda).map_err(|_| TclError::plain(bad_lambda(&lambda)))?;
+    let mut here = "::".to_string();
     let (params, body) = match parts.as_slice() {
         [params, body] => (params, body),
-        // The third element is a namespace. This frontend has one namespace, so
-        // any other is refused rather than silently ignored.
-        [params, body, ns] if ns == "::" || ns.is_empty() => (params, body),
-        [_, _, ns] => {
+        // The third element is the namespace the body runs in.
+        [params, body, ns] => {
             // A namespace that does not exist is refused as tclsh refuses it,
             // resolved against the global one (`TclGetNamespaceFromObj`).
             let absolute = crate::cmd_namespace::resolve("::", ns);
@@ -3136,9 +3368,8 @@ fn apply_op(interp: &Shared, vm: &mut VM, argc: u8) -> Result<(), TclError> {
             {
                 return Err(crate::cmd_namespace::namespace_not_found(&absolute, "::"));
             }
-            return Err(TclError::plain(format!(
-                "the namespace \"{ns}\" of a lambda is not supported yet: this frontend has only \"::\""
-            )));
+            here = absolute;
+            (params, body)
         }
         _ => return Err(TclError::plain(bad_lambda(&lambda))),
     };
@@ -3172,11 +3403,16 @@ fn apply_op(interp: &Shared, vm: &mut VM, argc: u8) -> Result<(), TclError> {
         src.push_str(&crate::list::quote(a, false));
     }
 
-    flush(&vm.chunk, interp, &vm.globals);
     crate::errinfo::enter_lambda(&lambda);
-    let result = run_source(interp, &src);
+    let result = with_written_back(interp, vm, |interp| {
+        let site = crate::levels::Site {
+            view: None,
+            ns: here,
+            ..crate::levels::here()
+        };
+        run_source_at(interp, &src, site)
+    });
     crate::errinfo::leave_lambda();
-    vm.globals = seed(&vm.chunk, interp);
     // The synthesized name must not surface in a diagnostic the script can see:
     // tclsh reports a lambda's arity against `apply lambdaExpr`.
     // A lambda's body ends at a procedure boundary like any other, so a
@@ -3212,13 +3448,18 @@ fn rename_lambda(msg: &str) -> String {
 
 /// Write the running chunk's variables back into the interpreter, so a nested
 /// script sees what the chunk has done.
-pub(crate) fn flush_globals(vm: &VM, interp: &Shared) {
+///
+/// Everything that starts a nested run goes through here first, so this is also
+/// where the VM is recorded as waiting ([`crate::levels::suspend`]).
+pub(crate) fn flush_globals(vm: &mut VM, interp: &Shared) {
     flush(&vm.chunk, interp, &vm.globals);
+    crate::levels::suspend(vm);
 }
 
 /// Project the interpreter's variables back into the running chunk, so the
 /// chunk sees what a nested script did.
 pub(crate) fn reseed_globals(vm: &mut VM, interp: &Shared) {
+    crate::levels::resume();
     vm.globals = reproject(&vm.chunk, interp, &vm.globals);
 }
 
@@ -3268,10 +3509,20 @@ pub(crate) fn global_value(interp: &Shared, name: &str) -> Option<Value> {
 /// the compiler generated for its own loop state is not a script's variable and
 /// is left out, as it is everywhere else.
 pub(crate) fn global_names_of(interp: &Shared, vm: &VM) -> Vec<String> {
-    let mut names: Vec<String> = interp
-        .lock()
-        .expect("interpreter lock")
-        .globals
+    names_of(interp, vm, false)
+}
+
+/// Every variable a bare name can reach where a script that is no procedure
+/// body runs: the frame's own when it runs in a frame, the globals otherwise.
+pub(crate) fn visible_names_of(interp: &Shared, vm: &VM) -> Vec<String> {
+    names_of(interp, vm, true)
+}
+
+fn names_of(interp: &Shared, vm: &VM, in_view: bool) -> Vec<String> {
+    let state = interp.lock().expect("interpreter lock");
+    let view = state.current_view().filter(|_| in_view);
+    let table = view.map_or(&state.globals, |view| &view.table);
+    let mut names: Vec<String> = table
         .keys()
         .filter(|n| !n.starts_with('\u{0}'))
         .cloned()
@@ -3285,6 +3536,12 @@ pub(crate) fn global_names_of(interp: &Shared, vm: &VM) -> Vec<String> {
     );
     for (slot, name) in named {
         if name.starts_with('\u{0}') {
+            continue;
+        }
+        // A name of the other table: a global while the frame's are listed, or
+        // a local of the frame while the globals are.
+        let local = state.view.is_some() && !crate::cmd_namespace::is_namespaced(name);
+        if state.view.is_some() && local != in_view {
             continue;
         }
         // The chunk's spelling of an explicitly qualified name carries a `::`
@@ -3335,9 +3592,7 @@ struct VmScriptHost<'a> {
 
 impl crate::cmd_package::ScriptHost for VmScriptHost<'_> {
     fn eval(&mut self, src: &str) -> Result<String, TclError> {
-        flush(&self.vm.chunk, self.interp, &self.vm.globals);
-        let result = run_source(self.interp, src);
-        self.vm.globals = reproject(&self.vm.chunk, self.interp, &self.vm.globals);
+        let result = with_written_back(self.interp, self.vm, |interp| run_source(interp, src));
         result.map(|v| to_tcl_string(&v))
     }
 }
@@ -3574,6 +3829,7 @@ impl Machine {
         vm.clear_halt();
         let outcome = vm.run();
         let globals = std::mem::take(&mut vm.globals);
+        crate::levels::resume();
         self.hooks
             .interp
             .lock()
@@ -5841,7 +6097,7 @@ pub(crate) fn note_procs(chunk: &fusevm::Chunk, procs: &[(String, ProcParams)]) 
 /// top level find the base frame and answer where tclsh reports `bad level "1"`,
 /// and it is the same count `info level`, `uplevel` and `upvar` must agree on.
 pub(crate) fn current_level(vm: &VM) -> i64 {
-    levels(vm).len() as i64
+    crate::levels::base() + levels(vm).len() as i64
 }
 
 /// The absolute VM frame index of Tcl level `level`, or `None` when there is no
@@ -5851,7 +6107,7 @@ pub(crate) fn current_level(vm: &VM) -> i64 {
 /// and level 1 the outermost, so level `n` is `current - n` steps further out.
 pub(crate) fn frame_of_level(vm: &VM, level: i64) -> Option<usize> {
     let ups = levels(vm);
-    let out = usize::try_from(ups.len() as i64 - level).ok()?;
+    let out = usize::try_from(ups.len() as i64 + crate::levels::base() - level).ok()?;
     let up = *ups.get(out)?;
     vm.frames.len().checked_sub(up + 1)
 }
