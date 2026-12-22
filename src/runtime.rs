@@ -1087,6 +1087,7 @@ pub(crate) fn call_in_chunk(
     chunk: &Arc<Chunk>,
     entry: usize,
     projected: bool,
+    level: i64,
     actuals: Vec<Value>,
 ) -> Result<Value, TclError> {
     {
@@ -1098,10 +1099,10 @@ pub(crate) fn call_in_chunk(
         }
         state.depth += 1;
     }
-    // The activation counts from the level of the command that calls it, and
-    // its globals are the interpreter's whatever that command's names mean.
+    // The activation counts from the level it is called from, and its globals are
+    // the interpreter's whatever the calling command's names mean.
     let site = crate::levels::Site {
-        level: crate::levels::caller_level(),
+        level,
         view: projected.then_some(NO_VIEW),
         ns: "::".to_string(),
         frame: false,

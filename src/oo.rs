@@ -2049,9 +2049,14 @@ fn run_proc(
         c.borrow_mut()
             .push((crate::procs::body_of(&compiled), words))
     });
+    // `next` runs the implementation it reaches from the frame that called the
+    // method, not from the method's (`iPtr->varFramePtr = framePtr->callerVarPtr`,
+    // `generic/tclOOBasic.c`). Nothing else enters a chain past its start.
+    let by_next = i64::from(matches!(frame, Frame::Method { index: 1.., .. }));
     let result = crate::runtime::with_written_back(interp, vm, |interp| {
+        let level = crate::levels::caller_level() - by_next;
         with_frame(interp, frame, || {
-            crate::procs::call_compiled(interp, &compiled, actuals)
+            crate::procs::call_compiled(interp, &compiled, level, actuals)
         })
     });
     METHOD_CALLS.with(|c| c.borrow_mut().pop());

@@ -648,9 +648,6 @@ approximated, and nothing is silently mis-run.
     `uplevel` runs answer from the innermost method invocation, because the
     nested script does not carry the namespace or the frame it runs in; tclsh
     answers from that frame.
-  * `upvar` and `uplevel` from a method body reach the caller's frame only
-    when the caller is the global level: a method runs as a call across
-    chunks, with the limit every procedure defined in another chunk has.
   * `info object creationid` is the object's number, not tclsh's internal
     epoch. `info object methods` without `-all`, `info object vars` and `info
     class methods` without `-all` are sorted where tclsh answers in hash order.

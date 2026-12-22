@@ -388,14 +388,15 @@ pub(crate) fn call_op(interp: &Shared, vm: &mut VM, argc: u8) -> Result<(), TclE
 }
 
 /// The value of the procedure `p` called with `actuals` — one value per formal
-/// parameter, as [`actuals`] arranges them — run to its end before this
+/// parameter, as [`actuals`] arranges them — from `level`, run to its end before this
 /// returns, on a VM of its own over the chunk the body was compiled into.
 pub(crate) fn call_compiled(
     interp: &Shared,
     p: &RuntimeProc,
+    level: i64,
     actuals: Vec<Value>,
 ) -> Result<Value, TclError> {
-    crate::runtime::call_in_chunk(interp, &p.chunk, p.entry, p.projected, actuals)
+    crate::runtime::call_in_chunk(interp, &p.chunk, p.entry, p.projected, level, actuals)
 }
 
 /// Run the command `words` spells and answer its value, synchronously: an
@@ -419,7 +420,7 @@ pub(crate) fn call_words_sync(
             let actuals = actuals(&name, &p.sig, args).map_err(TclError::plain)?;
             crate::runtime::with_written_back(interp, vm, |interp| {
                 crate::levels::called_as(words.to_vec());
-                call_compiled(interp, &p, actuals)
+                call_compiled(interp, &p, crate::levels::caller_level(), actuals)
             })
         }
         None if reaches_builtin(interp, ns, &name) => {
@@ -670,7 +671,14 @@ fn enter_elsewhere(
     words.extend_from_slice(args);
     let value = crate::runtime::with_written_back(interp, vm, |interp| {
         crate::levels::called_as(words);
-        crate::runtime::call_in_chunk(interp, &chunk, entry, projected, actuals)
+        crate::runtime::call_in_chunk(
+            interp,
+            &chunk,
+            entry,
+            projected,
+            crate::levels::caller_level(),
+            actuals,
+        )
     })?;
     vm.push(value);
     Ok(())
