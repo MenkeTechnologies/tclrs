@@ -313,16 +313,10 @@ fn unsupported_constructs_are_refused() {
         // `array startsearch` stood here after that, refused for want of a
         // cursor kept across commands. The search-token family is built now and
         // byte-compared against tclsh in `tests/array_differential.rs`.
-        // This entry was `expr {sin(1)}` until `src/expr_math.rs` landed the
-        // whole of `mathfunc(n)`; `sin` is an answer now, so the entry moved
-        // to the part of `expr`'s function call that is still not built — a
-        // function a *script* defines. tclsh resolves `triple(2)` to the
-        // command `tcl::mathfunc::triple`, so a procedure of that name
-        // extends `expr`; here only the built-in table is consulted, and the
-        // name resolves to nothing. The wording is tclsh's own for a name
-        // that answers to no command.
+        // A function of `expr` is the command `tcl::mathfunc::name`, so one that
+        // nothing defines is refused by that name.
         (
-            "proc tcl::mathfunc::triple {x} {expr {3*$x}}\nputs [expr {triple(2)}]",
+            "puts [expr {triple(2)}]",
             "invalid command name \"tcl::mathfunc::triple\"",
         ),
         // A `break` that reaches the outermost level is reported by what it

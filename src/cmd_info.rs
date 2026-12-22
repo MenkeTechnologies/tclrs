@@ -624,17 +624,6 @@ pub(crate) fn extension(vm: &mut VM, id: u16, arg: u8) -> Result<(), String> {
             )))));
             Ok(())
         }
-        ext::FUNCTIONS => {
-            let pattern = to_tcl_string(&vm.pop());
-            let mut names: Vec<String> = crate::expr_math::names()
-                .iter()
-                .filter(|name| crate::list::glob_match(&pattern, name))
-                .map(|name| (*name).to_string())
-                .collect();
-            names.sort();
-            vm.push(Value::Str(Arc::new(crate::list::join(&names))));
-            Ok(())
-        }
         ext::SET_SCRIPT => {
             // Returns the name it was given, as tclsh does, so
             // `set old [info script $new]` is a swap.
@@ -650,6 +639,15 @@ pub(crate) fn extension(vm: &mut VM, id: u16, arg: u8) -> Result<(), String> {
         }
         other => Err(format!("unknown info op {other}")),
     }
+}
+
+/// `info functions pattern`: the commands of `::tcl::mathfunc`.
+pub(crate) fn functions_op(interp: &crate::runtime::Shared, vm: &mut VM) {
+    let pattern = to_tcl_string(&vm.pop());
+    let state = interp.lock().expect("interpreter lock");
+    let mut names = state.ns.functions();
+    names.retain(|name| crate::list::glob_match(&pattern, name));
+    vm.push(Value::Str(Arc::new(crate::list::join(&names))));
 }
 
 /// `info args`, `info body` and `info default`: the procedure is found as

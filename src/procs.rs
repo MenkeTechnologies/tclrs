@@ -701,7 +701,7 @@ fn foreign(interp: &Shared, vm: &mut VM, name: &str, args: &[Value]) -> Result<(
         let words: Vec<Value> = words.into_iter().map(|w| Value::Str(Arc::new(w))).collect();
         let callee = to_tcl_string(&words[0]);
         let defined = defined_proc(interp, &callee);
-        let outcome = if defined.is_none() && crate::names::is_command(&callee) {
+        let outcome = if defined.is_none() && reaches_builtin(interp, None, &callee) {
             as_script(interp, vm, &words, None)
         } else {
             dispatch(interp, vm, &callee, &words[1..], 0, defined)
@@ -1103,13 +1103,37 @@ impl Compiler {
     /// still runs even when the dispatch then fails, which is the order Tcl
     /// substitutes in and the order [`Compiler::defer`] already preserved.
     pub(crate) fn call_runtime(&mut self, name: &str, args: &[Word]) -> Result<(), CompileError> {
-        let count = u8::try_from(args.len() + 2)
+        self.call_runtime_named(name, args.len(), |c| {
+            args.iter().try_for_each(|arg| c.word(arg))
+        })
+    }
+
+    /// [`Compiler::call_runtime_scoped`] for a call whose `argc` arguments are not
+    /// words: `push` lowers them, one value each.
+    pub(crate) fn call_runtime_with(
+        &mut self,
+        name: &str,
+        argc: usize,
+        push: impl FnOnce(&mut Self) -> Result<(), CompileError>,
+    ) -> Result<(), CompileError> {
+        if self.ns.at_global() {
+            return self.call_runtime_named(name, argc, push);
+        }
+        let scoped = format!("{}{}{name}", self.ns.current, crate::oo::NS_MARK);
+        self.call_runtime_named(&scoped, argc, push)
+    }
+
+    fn call_runtime_named(
+        &mut self,
+        name: &str,
+        argc: usize,
+        push: impl FnOnce(&mut Self) -> Result<(), CompileError>,
+    ) -> Result<(), CompileError> {
+        let count = u8::try_from(argc + 2)
             .map_err(|_| self.err(format!("more than 253 arguments to the command \"{name}\"")))?;
         self.push_value(Value::Int(self.command_line as i64));
         self.push_str(name);
-        for arg in args {
-            self.word(arg)?;
-        }
+        push(self)?;
         // The op consumes the line, the name and every argument, and leaves the
         // command's value: `count` off the stack for one on. The two operands
         // the compiler synthesised are part of that count, so the depth this
@@ -1127,11 +1151,12 @@ impl Compiler {
         name: &str,
         args: &[Word],
     ) -> Result<(), CompileError> {
-        if self.ns.at_global() || name.starts_with("::") {
+        if name.starts_with("::") {
             return self.call_runtime(name, args);
         }
-        let scoped = format!("{}{}{name}", self.ns.current, crate::oo::NS_MARK);
-        self.call_runtime(&scoped, args)
+        self.call_runtime_with(name, args.len(), |c| {
+            args.iter().try_for_each(|arg| c.word(arg))
+        })
     }
 
     /// A command with at least one `{*}` word (rule 5 of the dodekalogue).

@@ -1133,12 +1133,6 @@ approximated, and nothing is silently mis-run.
   precision and truncates; tclrs saturates at the `i64` ends instead. Both
   produce an index far outside any list, so no case is known where the two
   differ, but the mechanism is not the same one.
-- **Math functions a script defines.** The built-in set is complete —
-  `src/expr_math.rs` carries every name tclsh 9.0.4 registers under
-  `::tcl::mathfunc::` — but `expr` consults only that table. tclsh resolves
-  `triple(2)` to the *command* `tcl::mathfunc::triple`, so a procedure of that
-  name extends `expr`; here the name resolves to nothing and the call is
-  `invalid command name "tcl::mathfunc::triple"`.
 - **Two answers a math function gives that this build cannot reproduce
   exactly.** `sin`, `cos` and `tan` of a large argument differ from tclsh in the
   last unit in the last place, because the reference interpreter on this machine

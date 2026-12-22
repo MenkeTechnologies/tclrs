@@ -482,6 +482,23 @@ impl Registry {
         );
     }
 
+    /// The `expr` functions: the built-in ones still in place, and the commands
+    /// scripts have added to `::tcl::mathfunc`.
+    pub(crate) fn functions(&self) -> Vec<String> {
+        let mut names: BTreeSet<String> = crate::expr_math::names()
+            .into_iter()
+            .filter(|name| !self.gone.contains(&format!("::tcl::mathfunc::{name}")))
+            .map(str::to_string)
+            .collect();
+        names.extend(
+            self.commands
+                .keys()
+                .filter(|fqn| parent_of(fqn) == "::tcl::mathfunc")
+                .map(|fqn| tail(fqn).to_string()),
+        );
+        names.into_iter().collect()
+    }
+
     /// The names `rename` or a deletion took a command from.
     pub(crate) fn gone_names(&self) -> impl Iterator<Item = &str> {
         self.gone.iter().map(String::as_str)

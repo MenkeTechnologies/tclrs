@@ -96,20 +96,56 @@ pub fn names() -> Vec<&'static str> {
 
 /// Lower `name(arg, …)`.
 ///
-/// An unknown name is `invalid command name "tcl::mathfunc::name"`, which is
-/// both tclsh's wording and one of the failures
-/// [`crate::compiler::defers_to_run_time`] turns into code — so a call in a
-/// branch that is never taken costs the script nothing, exactly as in tclsh
-/// where the name is resolved by `INST_INVOKE`.
+/// `CompileExprTree` (`generic/tclCompExpr.c`) makes a call the command
+/// `tcl::mathfunc::name` with the operands as its words, which `INST_INVOKE`
+/// resolves from the current namespace and then the global one. A name that is
+/// no built-in function, or one a procedure has taken, is called that way here;
+/// every other built-in is its own op.
 pub(crate) fn compile(c: &mut Compiler, name: &str, args: &[Expr]) -> Result<(), CompileError> {
-    let Some(id) = FUNCTIONS.iter().position(|(n, _)| *n == name) else {
-        return c.error(format!("invalid command name \"tcl::mathfunc::{name}\""));
+    let command = format!("{COMMAND_NS}{name}");
+    let id = FUNCTIONS.iter().position(|(n, _)| *n == name);
+    let Some(id) = id.filter(|_| !c.is_replaced(&command)) else {
+        return c.call_runtime_with(&command, args.len(), |c| {
+            args.iter().try_for_each(|arg| c.expr(arg))
+        });
     };
     let Ok(argc) = u8::try_from(args.len()) else {
         return c.error("too many arguments for one command");
     };
     for arg in args {
         c.expr(arg)?;
+    }
+    let id = crate::compiler::ext::MATH_BASE + id as u16;
+    c.emit(Op::Extended(id, argc), 1 - args.len() as i32);
+    Ok(())
+}
+
+/// The namespace the functions are commands in, as a prefix of their names.
+const COMMAND_NS: &str = "tcl::mathfunc::";
+
+/// The function a command name reaches: `tcl::mathfunc::sqrt` is `sqrt`.
+fn function_of(command: &str) -> Option<usize> {
+    let name = command.strip_prefix(COMMAND_NS)?;
+    FUNCTIONS.iter().position(|(n, _)| *n == name)
+}
+
+/// Whether `name` is a built-in function written as the command it is.
+pub(crate) fn is_function_command(name: &str) -> bool {
+    function_of(name).is_some()
+}
+
+/// Lower `tcl::mathfunc::name arg …`.
+pub(crate) fn compile_command(
+    c: &mut Compiler,
+    command: &str,
+    args: &[crate::parser::Word],
+) -> Result<(), CompileError> {
+    let id = function_of(command).expect("the dispatch arm asked first");
+    let Ok(argc) = u8::try_from(args.len()) else {
+        return c.error("too many arguments for one command");
+    };
+    for arg in args {
+        c.word(arg)?;
     }
     let id = crate::compiler::ext::MATH_BASE + id as u16;
     c.emit(Op::Extended(id, argc), 1 - args.len() as i32);

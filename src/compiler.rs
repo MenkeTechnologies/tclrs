@@ -2211,6 +2211,27 @@ impl Compiler {
         self.exec_traced.insert(key);
     }
 
+    /// Whether the global command `name` is called through the run-time dispatch:
+    /// one an execution trace is held on, or a built-in that was replaced or
+    /// renamed.
+    fn decided_when_run(&self, name: &str) -> bool {
+        !self.exec_traced.is_empty()
+            && self
+                .exec_traced
+                .contains(&format!("::{}", name.trim_start_matches("::")))
+    }
+
+    /// Whether the built-in command `name`, a qualified name written relative to
+    /// the current namespace, may be a procedure's: one that took its name, or
+    /// one of the current namespace's that is found before it.
+    pub(crate) fn is_replaced(&self, name: &str) -> bool {
+        let scoped = crate::cmd_namespace::resolve(&self.ns.current, name);
+        let scoped = crate::cmd_namespace::store_key(&scoped);
+        self.decided_when_run(name)
+            || self.procs.contains_key(scoped)
+            || self.runtime.contains(scoped)
+    }
+
     /// Whether the variable written `name` (`a` or `a(i)`) is one a trace is
     /// held on, as the code being lowered reaches it.
     pub(crate) fn is_traced(&self, name: &str) -> bool {
@@ -2705,11 +2726,7 @@ impl Compiler {
     fn dispatch(&mut self, name: &str, args: &[Word]) -> Result<(), CompileError> {
         // A command an execution trace is held on is called through the run-time
         // dispatch, which is where the `enter` and `leave` callbacks run.
-        if !self.exec_traced.is_empty()
-            && self
-                .exec_traced
-                .contains(&format!("::{}", name.trim_start_matches("::")))
-        {
+        if self.decided_when_run(name) {
             let mut words = vec![Word {
                 parts: vec![Part::Lit(name.to_string())],
                 braced: true,
@@ -2832,6 +2849,9 @@ impl Compiler {
             // and a qualified name would otherwise be looked for among the
             // script's own procedures. A bare operator reaches the module
             // through `namespace import` instead (`Compiler::ns_call`).
+            name if crate::expr_math::is_function_command(name) => {
+                crate::expr_math::compile_command(self, name, args)
+            }
             name if crate::cmd_mathop::operator(name).is_some() => {
                 crate::cmd_mathop::compile(self, name, name, args)
             }

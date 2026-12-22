@@ -61,7 +61,7 @@ pub fn commands() -> Vec<&'static str> {
 /// only the running script knows. Both read `TABLES`, so neither can be the
 /// only one that knows about a command.
 pub fn is_command(name: &str) -> bool {
-    TABLES.iter().any(|t| t.contains(&name)) || global_command(name).is_some()
+    in_tables(name) || global_command(name).is_some()
 }
 
 /// The built-in command a name written with a leading `::` reaches, as the
@@ -81,7 +81,14 @@ pub fn is_command(name: &str) -> bool {
 /// its own: inside `namespace eval ns`, `::string` is never `ns::string`.
 pub fn global_command(name: &str) -> Option<&str> {
     let rest = name.strip_prefix("::")?.trim_start_matches(':');
-    TABLES.iter().any(|t| t.contains(&rest)).then_some(rest)
+    in_tables(rest).then_some(rest)
+}
+
+/// Whether `name`, spelled without a leading `::`, is a built-in command. The
+/// `expr` functions are commands too, and are kept out of the vocabulary
+/// [`commands`] lists because `info functions` is where a script finds them.
+fn in_tables(name: &str) -> bool {
+    TABLES.iter().any(|t| t.contains(&name)) || crate::expr_math::is_function_command(name)
 }
 
 /// A command name as the tables spell it: the simple name for a leading-`::`

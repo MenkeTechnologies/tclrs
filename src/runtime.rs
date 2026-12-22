@@ -1019,7 +1019,8 @@ fn live_arrays(state: &State, src: &str) -> Vec<String> {
         .chain(
             state
                 .replaced_builtins()
-                .filter(|name| src.contains(*name))
+                // An `expr` function is written without the namespace it is in.
+                .filter(|name| src.contains(crate::cmd_namespace::tail(name)))
                 .map(|name| format!("{}::{name}", crate::compiler::EXEC_MARK)),
         )
         .chain(
@@ -2369,6 +2370,10 @@ impl Hooks {
                 // `info frame` counts the scripts that are running as well as the
                 // procedure activations, and only the interpreter knows the first.
                 crate::cmd_info::ext::FRAME => info_frame_op(&interp, vm, arg),
+                crate::cmd_info::ext::FUNCTIONS => {
+                    crate::cmd_info::functions_op(&interp, vm);
+                    Ok(())
+                }
                 crate::cmd_info::ext::CONSTANT | crate::cmd_info::ext::CONSTS => {
                     info_consts_op(&interp, vm, id);
                     Ok(())
