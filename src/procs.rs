@@ -375,6 +375,14 @@ pub(crate) fn call_op(interp: &Shared, vm: &mut VM, argc: u8) -> Result<(), TclE
             vm.push(outcome?);
             return Ok(());
         }
+        // A name that reached no built-in command when the chunk was compiled and
+        // does now, `rename` having given it to one.
+        if reaches_builtin(interp, ns.as_deref(), name) {
+            let mut words = vec![Value::Str(Arc::new(name.to_string()))];
+            words.extend_from_slice(args);
+            let declared = crate::cmd_scope::running_declared(vm);
+            return as_script(interp, vm, &words, Some(&declared));
+        }
     }
     dispatch(interp, vm, name, args, line, defined)
 }
@@ -414,7 +422,7 @@ pub(crate) fn call_words_sync(
                 call_compiled(interp, &p, actuals)
             })
         }
-        None if crate::names::is_command(&name) => {
+        None if reaches_builtin(interp, ns, &name) => {
             as_script(interp, vm, words, None)?;
             Ok(vm.pop())
         }
@@ -440,6 +448,22 @@ pub(crate) fn invoke(
 ) -> Result<(), TclError> {
     let defined = defined_proc(interp, name);
     dispatch(interp, vm, name, args, line, defined)
+}
+
+/// Whether `name`, written in namespace `ns`, reaches a built-in command: by the
+/// command's own name while that has not been renamed or deleted, or by a name
+/// `rename` gave it.
+fn reaches_builtin(interp: &Shared, ns: Option<&str>, name: &str) -> bool {
+    use crate::cmd_namespace::resolve;
+    let state = interp.lock().expect("interpreter lock");
+    let global = resolve("::", name);
+    if crate::names::is_command(name) && !state.ns.is_gone(&global) {
+        return true;
+    }
+    ns.map(|ns| resolve(ns, name))
+        .into_iter()
+        .chain([global])
+        .any(|fqn| state.ns.builtin_aliases.contains_key(&fqn))
 }
 
 /// What the interpreter's run-time command table holds for `name`.
@@ -796,8 +820,9 @@ pub(crate) fn expand_call_op(interp: &Shared, vm: &mut VM, argc: u8) -> Result<(
         let defined = defined_proc(interp, &scoped);
         let outcome = match &defined {
             Some(p) => enter_elsewhere(interp, vm, &name, p, args),
-            None if crate::names::is_command(&name) => {
-                as_script(interp, vm, &words, Some(&declared)).map_err(|e| here(e.msg))
+            None if reaches_builtin(interp, ns.as_deref(), &name) => {
+                as_script(interp, vm, &words, Some(&declared))
+                    .map_err(|e| TclError { line: at, ..e })
             }
             None => dispatch(interp, vm, &name, args, line, None),
         };
@@ -818,15 +843,14 @@ pub(crate) fn expand_call_op(interp: &Shared, vm: &mut VM, argc: u8) -> Result<(
         return outcome;
     }
     // A procedure of this interpreter wins over the compiled command of the same
-    // name, which cannot happen — `proc` refuses a built-in name — but the order
-    // is the one tclsh resolves in, and one lookup answers both questions: which
-    // procedure to enter, or whether to fall through to the compiler.
+    // name: it replaced that command when its `proc` ran.
     let defined = defined_proc(interp, &scoped);
-    if defined.is_none() && crate::names::is_command(&name) {
+    if defined.is_none() && reaches_builtin(interp, ns.as_deref(), &name) {
         return as_script(interp, vm, &words, Some(&declared)).map_err(|e| TclError {
-            info: e.info.clone(),
-            errorcode: e.errorcode.clone(),
-            ..here(e.msg)
+            // A `return`, `break` or `continue` the command ran keeps its code and
+            // the levels it has left to cross; only the place is this call's.
+            line: at,
+            ..e
         });
     }
     if defined.is_none() {
@@ -902,6 +926,13 @@ fn as_script(
     Ok(())
 }
 
+/// The entry in the compiler's set of run-time names that says a name has more
+/// than one top-level definition, and so no body a chunk's address book could
+/// give for it.
+fn defined_twice(name: &str) -> String {
+    format!("\u{0}twice:{name}")
+}
+
 impl Compiler {
     /// `proc name args body`.
     pub(crate) fn cmd_proc(&mut self, args: &[Word]) -> Result<(), CompileError> {
@@ -912,12 +943,15 @@ impl Compiler {
         // this compiler is running, so its calls can be `Op::Call`. Anywhere
         // else the binding is an event at run time, and both halves of that —
         // the definition and every call — go through the run-time table.
-        let at_top = self.top_level;
         let name = self.literal_of(name_w, "procedure name")?.to_string();
-        if Compiler::BUILTINS.contains(&name.as_str()) {
-            return self.error(format!(
-                "redefining the built-in command \"{name}\" is not supported"
-            ));
+        // The same goes for a name the script binds more than once, which only
+        // the running script can say the holder of.
+        let at_top = self.top_level && !self.runtime.contains(&defined_twice(&name));
+        // A procedure in place of a built-in command: every call to the name is
+        // decided when it runs, the built-in answering until the `proc` has.
+        if crate::names::is_command(&name) {
+            self.note_traced_command(&name);
+            self.seen_runtime.insert(name.clone());
         }
         if self.coros.contains(&name) {
             return self.error(format!(
@@ -947,13 +981,10 @@ impl Compiler {
             // matters, not whether the condition holds.
             self.seen_runtime.insert(name.clone());
         } else if !self.defined.insert(name.clone()) {
-            // Only a top-level definition claims the name at compile time, so
-            // only a second top-level one is a redefinition this compiler
-            // cannot represent. A conditional one is not: it replaces the
-            // command when it runs, which the run-time table does model.
-            return self.error(format!(
-                "procedure \"{name}\" is redefined, which is not supported"
-            ));
+            // The second definition of the name: the next pass binds it, and the
+            // first, when they run.
+            self.seen_runtime.insert(name.clone());
+            self.seen_runtime.insert(defined_twice(&name));
         }
         let slots = u8::try_from(sig.params.len())
             .map_err(|_| {
@@ -1445,7 +1476,13 @@ pub(crate) fn tailcall_op(
     let words = &words[1..];
     let name = to_tcl_string(&words[0]);
     let args = &words[1..];
-    let defined = defined_proc(interp, &name);
+    // The command resolves from the namespace of the body that names it.
+    let ns = crate::levels::site_in(vm).ns;
+    let scoped = match name.starts_with("::") {
+        true => None,
+        false => defined_proc(interp, &crate::cmd_namespace::resolve(&ns, &name)),
+    };
+    let defined = scoped.or_else(|| defined_proc(interp, &name));
     let mut declared = Some(declared.as_str());
     if replace && vm.frames.last().is_some_and(|f| f.entry_ip.is_some()) {
         let frame = vm.frames.pop().expect("an activation frame");
@@ -1461,7 +1498,7 @@ pub(crate) fn tailcall_op(
         // builtin tail-called from the callee.
         declared = Some("");
     }
-    if defined.is_none() && crate::names::is_command(&name) {
+    if defined.is_none() && reaches_builtin(interp, Some(&ns), &name) {
         return as_script(interp, vm, words, declared);
     }
     dispatch(interp, vm, &name, args, 0, defined)

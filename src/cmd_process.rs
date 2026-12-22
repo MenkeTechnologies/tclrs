@@ -894,10 +894,10 @@ fn compile_tailcall(c: &mut Compiler, args: &[Word]) -> Result<(), CompileError>
     // run against the activation (`TAILCALL_CALL`).
     let declared = c.declared_globals().unwrap_or_default();
     c.push_str(&declared);
-    // The name is resolved where the call is written, so an unqualified name
-    // inside a namespace reaches that namespace's procedure.
-    match args[0].as_literal().and_then(|n| c.ns_resolves(n)) {
-        Some(key) => c.push_str(&key),
+    // The op resolves the name from the body's namespace. An imported command is
+    // named by its origin, which is the procedure the run-time table holds.
+    match args[0].as_literal().and_then(|n| c.imported_origin(n)) {
+        Some(origin) => c.push_str(&crate::cmd_namespace::resolve("::", &origin)),
         None => c.word(&args[0])?,
     }
     for w in &args[1..] {

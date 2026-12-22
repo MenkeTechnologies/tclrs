@@ -1014,6 +1014,25 @@ fn live_arrays(state: &State, src: &str) -> Vec<String> {
                 .filter(|name| src.contains(name.trim_start_matches("::")))
                 .map(|name| format!("{}{name}", crate::compiler::EXEC_MARK)),
         )
+        // The built-in commands a procedure replaced or `rename` took away, whose
+        // calls the running script decides, and the names others now go by.
+        .chain(
+            state
+                .replaced_builtins()
+                .filter(|name| src.contains(*name))
+                .map(|name| format!("{}::{name}", crate::compiler::EXEC_MARK)),
+        )
+        .chain(
+            state
+                .ns
+                .builtin_aliases
+                .iter()
+                .filter(|(alias, _)| src.contains(crate::cmd_namespace::tail(alias)))
+                .map(|(alias, command)| {
+                    let pair = crate::list::join(&[alias, command]);
+                    format!("{}{pair}", crate::compiler::ALIAS_MARK)
+                }),
+        )
         .collect();
     names.sort_unstable();
     names
@@ -1514,6 +1533,16 @@ impl State {
     /// frame's locals and these are the rest of what the frame can see.
     pub(crate) fn frame_declared(&self) -> Option<&crate::levels::Declared> {
         self.current_view().map(|view| &view.declared)
+    }
+
+    /// The built-in commands whose own name no longer reaches them.
+    fn replaced_builtins(&self) -> impl Iterator<Item = &str> {
+        let gone = self.ns.gone_names().map(crate::cmd_namespace::store_key);
+        self.commands
+            .keys()
+            .map(String::as_str)
+            .chain(gone)
+            .filter(|name| crate::names::is_command(name))
     }
 
     /// The global the view `serial` binds `name` to, if it binds it.

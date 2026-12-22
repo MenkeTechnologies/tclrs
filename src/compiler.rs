@@ -34,6 +34,9 @@ pub(crate) const CONST_MARK: char = '\u{1}';
 pub(crate) const TRACE_MARK: char = '\u{2}';
 /// The same, for a command that holds an execution trace.
 pub(crate) const EXEC_MARK: char = '\u{3}';
+/// The same, for a second name `rename` gave a built-in command: the list of the
+/// name, fully qualified, and the command.
+pub(crate) const ALIAS_MARK: char = '\u{6}';
 /// The same, for the namespace a nested script runs in when that is not the
 /// global one.
 pub(crate) const NS_MARK: char = '\u{4}';
@@ -1388,6 +1391,10 @@ pub(crate) struct Compiler {
     pub(crate) noted_traces: HashSet<String>,
     /// Commands an execution trace is held on, the same way.
     pub(crate) exec_traced: HashSet<String>,
+    /// The built-in command each name `rename` moved one to stands for, by the
+    /// fully qualified name, as the interpreter held them when the chunk was
+    /// compiled.
+    pub(crate) builtin_aliases: HashMap<String, String>,
     /// The verb a refused write names: `set`, `incr` or `unset`.
     pub(crate) write_verb: &'static str,
     /// Names a write has been lowered for so far. A `const` after one of them
@@ -1540,6 +1547,15 @@ impl Compiler {
             }
         }
         let start = ns.current.clone();
+        let (aliases, arrays): (ArrayNames, ArrayNames) = arrays
+            .into_iter()
+            .partition(|name| name.starts_with(ALIAS_MARK));
+        let builtin_aliases = aliases
+            .iter()
+            .filter_map(|fact| crate::list::split(&fact[ALIAS_MARK.len_utf8()..]).ok())
+            .filter_map(|pair| <[String; 2]>::try_from(pair).ok())
+            .map(|[alias, command]| (alias, command))
+            .collect();
         let mut c = Compiler {
             b: ChunkBuilder::new(),
             tolerant_reads: Vec::new(),
@@ -1554,6 +1570,7 @@ impl Compiler {
             traced,
             noted_traces: HashSet::new(),
             exec_traced,
+            builtin_aliases,
             write_verb: "set",
             written: HashSet::new(),
             arrays,
@@ -2701,14 +2718,27 @@ impl Compiler {
             words.extend(args.iter().cloned());
             return self.call_expanded(&words);
         }
+        // A name bound when the script runs — defined twice, conditionally, or
+        // handed to `rename` — is looked up then, ahead of anything this chunk
+        // could bind it to.
+        if let Some(key) = self.runtime_ns_key(name) {
+            return self.call_runtime(&key, args);
+        }
+        // A built-in command under the name `rename` gave it.
+        let command = [self.ns.current.as_str(), "::"]
+            .iter()
+            .map(|ns| crate::cmd_namespace::resolve(ns, name))
+            .find_map(|fqn| self.builtin_aliases.get(&fqn).cloned());
+        if let Some(command) = command {
+            return self
+                .dispatch_named(&command, args)
+                .map_err(|e| e.respelled(&command, name));
+        }
         // A command of the current namespace is found before a global one of
         // the same name, built-ins included: `TclGetNamespaceForQualName`'s
         // two-step search, so `namespace eval n {proc string args {}; string x}`
         // calls `::n::string`.
         if self.ns_shadows(name) {
-            if let Some(key) = self.runtime_ns_key(name) {
-                return self.call_runtime(&key, args);
-            }
             return crate::cmd_namespace::call(self, name, args);
         }
         self.dispatch_named(name, args)

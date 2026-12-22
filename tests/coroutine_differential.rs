@@ -321,14 +321,6 @@ fn unsupported_coroutine_constructs_are_refused() {
             "proc g {} {yield}\ncoroutine set g",
             "redefining the built-in command \"set\"",
         ),
-        (
-            "proc yield {} {}",
-            "redefining the built-in command \"yield\"",
-        ),
-        (
-            "proc coroutine {a b} {}",
-            "redefining the built-in command \"coroutine\"",
-        ),
         // Argument counts, at the creation and at the commands themselves.
         (
             "coroutine",

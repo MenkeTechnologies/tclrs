@@ -401,6 +401,9 @@ pub struct Registry {
     /// deleted command apart from a name that never existed. Read by
     /// [`ext::RENAME_GUARD`].
     gone: BTreeSet<String>,
+    /// Built-in commands `rename` moved: the new name, fully qualified, and the
+    /// command it reaches.
+    pub(crate) builtin_aliases: BTreeMap<String, String>,
 }
 
 /// The namespace tclsh keeps the `expr` operators in as commands
@@ -470,12 +473,22 @@ impl Registry {
             self.ensure(&ns);
         }
         self.gone.remove(fqn);
+        self.builtin_aliases.remove(fqn);
         self.commands.insert(
             fqn.to_string(),
             Entry {
                 origin: fqn.to_string(),
             },
         );
+    }
+
+    /// The names `rename` or a deletion took a command from.
+    pub(crate) fn gone_names(&self) -> impl Iterator<Item = &str> {
+        self.gone.iter().map(String::as_str)
+    }
+
+    pub(crate) fn is_gone(&self, fqn: &str) -> bool {
+        self.gone.contains(fqn)
     }
 
     pub fn command(&self, fqn: &str) -> Option<&Entry> {
@@ -485,6 +498,7 @@ impl Registry {
     /// Take a command away, as deleting it does — an object's, when the object
     /// is destroyed.
     pub(crate) fn forget_command(&mut self, fqn: &str) {
+        self.builtin_aliases.remove(fqn);
         if self.commands.remove(fqn).is_some() {
             self.gone.insert(fqn.to_string());
         }
@@ -1116,11 +1130,28 @@ impl Compiler {
             // old name reached. A call written *before* it still reaches the
             // procedure under the new name; BUGS.md records that.
             let from = store_key(&resolve(&self.ns.current, name)).to_string();
+            let to = new
+                .as_literal()
+                .filter(|to| !to.is_empty())
+                .map(|to| store_key(&resolve(&self.ns.current, to)).to_string());
+            // A built-in command: calls by either name are decided when they run.
+            if crate::names::is_command(store_key(name)) {
+                self.note_traced_command(name);
+                if let Some(to) = &to {
+                    self.note_traced_command(to);
+                }
+            }
+            // A procedure under two names in turn: which of them holds it is a
+            // fact about the running script.
+            if self.procs.contains_key(&from) {
+                self.seen_runtime.extend(to.iter().chain([&from]).cloned());
+            }
             if let Some(to) = new.as_literal().filter(|t| !t.is_empty()) {
                 let to = store_key(&resolve(&self.ns.current, to)).to_string();
                 // Onto a name that is already a procedure the `rename` is
                 // refused when it runs, and nothing becomes a second name.
-                if self.procs.contains_key(&from) && !self.procs.contains_key(&to) {
+                let bound = self.procs.contains_key(&from) && !self.runtime.contains(&from);
+                if bound && !self.procs.contains_key(&to) {
                     self.ns.imports.insert(to, from);
                 }
             }
@@ -1248,6 +1279,12 @@ impl Compiler {
         }
     }
 
+    /// The key of the command `name` was imported from, when it was.
+    pub(crate) fn imported_origin(&self, name: &str) -> Option<String> {
+        let scoped = resolve(&self.ns.current, name);
+        self.ns.imports.get(store_key(&scoped)).cloned()
+    }
+
     /// The key of the run-time procedure `name` reaches from the namespace being
     /// compiled, when a `proc` outside the script's top level defines it.
     pub(crate) fn runtime_ns_key(&self, name: &str) -> Option<String> {
@@ -1278,6 +1315,9 @@ impl Compiler {
     /// the name, so the call needs a guard even though it resolves as before.
     pub(crate) fn ns_resolves(&self, name: &str) -> Option<String> {
         let scoped = store_key(&resolve(&self.ns.current, name)).to_string();
+        if self.runtime.contains(&scoped) {
+            return None;
+        }
         if let Some(origin) = self.ns.imports.get(&scoped) {
             return Some(origin.clone());
         }
@@ -1503,6 +1543,18 @@ pub(crate) fn extension(
 }
 
 impl Registry {
+    /// The built-in command `fqn` reaches, by its own name or by one `rename`
+    /// gave it.
+    fn builtin_at(&self, fqn: &str) -> Option<String> {
+        if let Some(command) = self.builtin_aliases.get(fqn) {
+            return Some(command.clone());
+        }
+        let own = !self.commands.contains_key(fqn) && !self.gone.contains(fqn);
+        crate::names::global_command(fqn)
+            .filter(|_| own)
+            .map(str::to_string)
+    }
+
     /// Whether a name was ever taken away by `rename` or `namespace delete`,
     /// which is what tells a deleted command apart from one that never existed.
     fn renamed_away(&self, fqn: &str) -> bool {
@@ -1573,7 +1625,9 @@ fn rename(
     // old entry is touched — so `rename f f` is `command already exists` and
     // leaves `f` where it was. The destination's namespace is created when it
     // is unknown, as `Tcl_CreateObjCommand` would.
-    if !state.ns.commands.contains_key(&old) {
+    // A built-in command has no entry of its own until it moves.
+    let builtin = state.ns.builtin_at(&old);
+    if !state.ns.commands.contains_key(&old) && builtin.is_none() {
         let verb = if args[1].is_empty() {
             "delete"
         } else {
@@ -1586,7 +1640,7 @@ fn rename(
     }
     let new = (!args[1].is_empty()).then(|| resolve(here, &args[1]));
     if let Some(new) = &new {
-        if state.ns.commands.contains_key(new) {
+        if state.ns.commands.contains_key(new) || state.ns.builtin_at(new).is_some() {
             return Err(TclError::plain(format!(
                 "can't rename to \"{}\": command already exists",
                 args[1]
@@ -1597,12 +1651,12 @@ fn rename(
             state.ns.ensure(&ns);
         }
     }
-    let mut entry = state
-        .ns
-        .commands
-        .remove(&old)
-        .expect("the old command was found above");
+    let mut entry = state.ns.commands.remove(&old).unwrap_or(Entry {
+        origin: old.clone(),
+    });
+    state.ns.builtin_aliases.remove(&old);
     let defined = state.commands.remove(store_key(&old));
+    let defined_nowhere = defined.is_none();
     let Some(new) = new else {
         state.ns.gone.insert(old);
         return Ok(String::new());
@@ -1620,6 +1674,13 @@ fn rename(
     state.ns.gone.remove(&new);
     if let Some(defined) = defined {
         state.commands.insert(store_key(&new).to_string(), defined);
+    }
+    if let Some(command) = builtin.filter(|_| defined_nowhere) {
+        if new != format!("::{command}") {
+            state.ns.builtin_aliases.insert(new.clone(), command);
+            state.ns.commands.insert(new, entry);
+        }
+        return Ok(String::new());
     }
     state.ns.commands.insert(new, entry);
     Ok(String::new())

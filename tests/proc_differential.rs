@@ -507,25 +507,6 @@ fn an_uncaught_error_escapes_and_a_caught_one_does_not() {
 #[test]
 fn unsupported_procedure_constructs_are_refused() {
     for (src, expected) in [
-        // A `proc` away from the top level is no longer refused — see
-        // `a_proc_away_from_the_top_level_binds_its_name_when_it_runs` below,
-        // which pins what it does instead. What a *conditional* definition
-        // still may not do is take a built-in command's name, because the
-        // built-in lowering would go on winning at every call site: the same
-        // refusal the top-level form gets, from the same place.
-        (
-            "if {1} {proc set {a b} {}}",
-            "redefining the built-in command \"set\"",
-        ),
-        (
-            "puts [proc while {a b} {}]",
-            "redefining the built-in command \"while\"",
-        ),
-        ("proc f {} {}\nproc f {} {}", "procedure \"f\" is redefined"),
-        (
-            "proc set {a b} {}",
-            "redefining the built-in command \"set\"",
-        ),
         (
             "proc f {{a b c}} {}",
             "too many fields in argument specifier",

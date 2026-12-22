@@ -173,16 +173,12 @@ fn proc_with_the_global_prefix_defines_the_command_the_bare_name_reaches() {
 }
 
 #[test]
-fn redefining_a_builtin_under_the_global_prefix_is_refused_as_the_bare_name_is() {
-    // A built-in this compiler lowers itself cannot be replaced; the global
-    // spelling is the same command, so it is refused with the same message
-    // rather than defining a procedure only `::puts` would reach.
-    let err = tclrs::eval("proc ::puts {args} {return redef}").unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("redefining the built-in command \"puts\" is not supported"),
-        "{err}"
-    );
+fn redefining_a_builtin_under_the_global_prefix_replaces_it_under_both_names() {
+    let out = run("rename puts out\n\
+                   proc ::puts {args} {return \"redef $args\"}\n\
+                   out [puts a b]\n\
+                   out [::puts c]");
+    assert_eq!(out, "redef a b\nredef c\n");
 }
 
 #[test]

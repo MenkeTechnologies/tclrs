@@ -1130,6 +1130,17 @@ pub(crate) fn dynamic_link(
     Ok(link_of_home(vm, &link).unwrap_or(link))
 }
 
+/// What the body of the innermost activation bound to globals, as
+/// [`crate::levels::encode_declared`] writes it. Empty outside one.
+pub(crate) fn running_declared(vm: &VM) -> String {
+    let bound = crate::runtime::levels(vm)
+        .first()
+        .and_then(|&frame| frame_slots(vm, frame))
+        .map(|body| body.declared.clone().into_iter().collect::<Vec<_>>())
+        .unwrap_or_default();
+    crate::levels::encode_declared(&bound)
+}
+
 /// The global the computed name `base` spells where the command stands, as the
 /// chunk would spell it, or `None` for a local of the running activation.
 ///

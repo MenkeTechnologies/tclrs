@@ -866,6 +866,9 @@ approximated, and nothing is silently mis-run.
   "gen"`, raised when the `coroutine` command runs. It works in tclsh. The two
   halves have the same fix: a coroutine entered through the run-time command
   table rather than through the sub table.
+- **A coroutine of a procedure the script defines twice at its top level** is
+  `invalid command name`: neither body is the one the name stands for until the
+  script runs, so neither has the sub-table entry a coroutine is entered through.
 - **A coroutine of a top-level procedure some conditional `proc` also
   redefines.** The coroutine is positioned at the *top-level* body, since that
   is the one with a sub-table entry, even when a conditional definition of the
@@ -1375,24 +1378,14 @@ T=./target/debug/tclrs
 tref() { printf '%s\n' "$1" >/tmp/c.tcl; tclsh /tmp/c.tcl; }   # ground truth
 ```
 
-### `rename` reaches a call the same chunk had already compiled
+### Replacing a built-in does not reach a chunk compiled before it
 
-`rename` updates the interpreter's command registry, which is what every
-`namespace which`, `namespace origin` and `info`-shaped query then answers from,
-and the compiler records a literal `rename` so that
-
-* a call written **after** `rename f g` under the new name `g` reaches `f`'s
-  body, and
-* a call under the old name `f` is guarded — one op, emitted only at a call site
-  whose name the same chunk renames — and refuses with `invalid command name
-  "f"`, which is what `rename tkInit {}` inside `tkInit`'s own body needs.
-
-What is not modelled is a call written **before** the `rename` runs but reached
-after it: `proc f {} {…}; proc g {} {f}; rename f {}; g` refuses in tclsh at the
-call inside `g` and reaches the body here, because the guard is placed by
-position in the source and `g`'s body was lowered before the `rename` was read.
-The same runtime command table that would fix "procedures across an `eval`"
-fixes this.
+A `proc` or `rename` that takes a built-in command's name makes every call to it
+in the same chunk, and in every chunk compiled afterwards, a run-time lookup. A
+chunk compiled earlier lowered the command to its own ops, and keeps them: a
+procedure the main script defined goes on writing with the built-in `puts` after
+a file it sources later replaces `puts`. tclsh bumps the interpreter's compile
+epoch and recompiles the body.
 
 
 - **Unreachable code costs a script nothing** — the whole class is closed. Both

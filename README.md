@@ -592,7 +592,9 @@ Calls follow the definition. A name the compiler can resolve keeps its direct
 `Op::Call`; a name some conditional `proc` defines resolves in a run-time
 command table instead, at every call site in the script — including the ones
 written above the definition, and including a name a top-level `proc` also
-claims, because only run time knows which definition ran last. The compiler
+claims, because only run time knows which definition ran last. A name the script
+defines twice or hands to `rename` is one of those, and so is a built-in command
+a `proc` replaces: the built-in answers until the `proc` has run. The compiler
 learns which names those are in its first pass and lowers their call sites in
 the second, so a script with no conditional `proc` compiles in one pass and its
 call sites are byte-identical to what they were. `bench/counted_loop_proc.tcl`
@@ -928,7 +930,7 @@ value does. [`BUGS.md`](BUGS.md) is the ledger.
 | `string wordend` / `wordstart` past ASCII | `string wordend/wordstart: characters beyond ASCII need Unicode category tables, which are not built yet` |
 | `format %a` / `%A`; any other letter is `bad field specifier "n"` instead. These are the one conversion Tcl does not perform: it builds the C spec and calls the platform `snprintf` (`generic/tclStringObj.c:2547`), so the answer is the C library's and the libraries this crate builds against do not agree — [see BUGS.md](BUGS.md) | `the "%a" conversion is not supported: tclsh hands it to the platform C library …` |
 | `regexp -about`. The group count is easy; the flag list is the reference engine's own compile-time telemetry (`REG_UUNPORT`, `REG_UNONPOSIX`, …), which a different engine can only guess at — and the result is one list, so half of it right and half of it guessed is a wrong list | `regexp -about is not supported yet: its second element is the reference engine's own compile-time telemetry …` |
-| Redefining a built-in — including from a `proc` away from the top level; redefining a procedure *at the top level*; a procedure and a coroutine of the same name. A `proc` away from the top level is *not* refused: it binds its name when it runs | `redefining the built-in command "set" is not supported` |
+| A procedure and a coroutine of the same name; a coroutine named after a built-in | `procedure "c" collides with a coroutine of the same name, which is not supported` |
 | `yield` or `yieldto` inside a script run by `eval`, `uplevel` or `apply`. tclsh suspends the coroutine from inside the nested script; here that script runs a machine of its own, below the VM that would have to park, and that VM saves only its own state — so resuming could not return to the middle of the script | `yield inside a script run by "eval", "uplevel" or "apply" is not supported: a coroutine cannot suspend across one` |
 | `coroutine` anywhere but a script's top level or a command substitution in one; a coroutine of a built-in or of anything but one of the script's procedures; `yieldto` at a command that is not a coroutine of the script | `"coroutine" is only supported at the top level of a script, or in a command substitution in one` |
 | A computed `namespace eval` name or body inside a procedure, or a computed `namespace import` pattern | `a computed "namespace eval" name is not supported yet: this frontend resolves namespaces while compiling, so the name has to be written out` |
