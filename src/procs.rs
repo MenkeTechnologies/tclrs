@@ -620,17 +620,11 @@ pub(crate) fn actuals(name: &str, sig: &Signature, args: &[Value]) -> Result<Vec
         return Err(format!("wrong # args: should be \"{}\"", sig.usage(name)));
     }
     let mut out = Vec::with_capacity(sig.params.len());
-    for i in 0..fixed {
+    for (i, param) in sig.params[..fixed].iter().enumerate() {
         out.push(match args.get(i) {
             Some(v) => v.clone(),
             // `required` guarantees the omitted parameters have defaults.
-            None => {
-                let default = sig.params[i]
-                    .default
-                    .as_deref()
-                    .expect("defaulted parameter");
-                literal_value(default)
-            }
+            None => literal_value(param.default.as_deref().expect("defaulted parameter")),
         });
     }
     if sig.variadic {
@@ -1229,14 +1223,11 @@ impl Compiler {
             return self.error(format!("wrong # args: should be \"{}\"", sig.usage(name)));
         }
 
-        for i in 0..fixed {
+        for (i, param) in sig.params[..fixed].iter().enumerate() {
             match args.get(i) {
                 Some(w) => self.word(w)?,
                 // `required` guarantees the omitted parameters have defaults.
-                None => {
-                    let default = sig.params[i].default.clone().expect("defaulted parameter");
-                    self.push_text(&default);
-                }
+                None => self.push_text(param.default.as_deref().expect("defaulted parameter")),
             }
         }
         if sig.variadic {
