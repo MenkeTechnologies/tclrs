@@ -3233,7 +3233,7 @@ impl Compiler {
             return Ok(());
         }
         self.expr(&parsed)?;
-        if !Self::yields_number(&parsed) || Self::nan_literal_result(&parsed) {
+        if !self.yields_number(&parsed) || Self::nan_literal_result(&parsed) {
             self.emit(Op::Extended(ext::CANON, 0), 0);
         }
         Ok(())
@@ -3852,7 +3852,7 @@ impl Compiler {
         if let Expr::Unary(UnOp::Not, operand) = e {
             if Self::substitutes(operand) {
                 self.expr(operand)?;
-                if !Self::yields_number(operand) || Self::can_be_nan(operand) {
+                if !self.yields_number(operand) || Self::can_be_nan(operand) {
                     self.emit(Op::Extended(ext::BOOL, 0), 0);
                 }
                 self.emit(Op::LogNot, 0);
@@ -3860,7 +3860,7 @@ impl Compiler {
             }
         }
         self.expr(e)?;
-        if !Self::yields_number(e) || Self::can_be_nan(e) {
+        if !self.yields_number(e) || Self::can_be_nan(e) {
             self.emit(Op::Extended(ext::BOOL, 0), 0);
         }
         Ok(())
@@ -4025,20 +4025,16 @@ impl Compiler {
         matches!(arm.as_ref(), Expr::Float(v, _) if v.is_nan()) || Self::folded_nan_condition(arm)
     }
 
-    fn yields_number(e: &Expr) -> bool {
+    fn yields_number(&self, e: &Expr) -> bool {
         match e {
             Expr::Int(_, _) | Expr::Float(_, _) => true,
             Expr::Subst(_) => false,
-            Expr::Unary(UnOp::Plus, operand) => Self::yields_number(operand),
+            Expr::Unary(UnOp::Plus, operand) => self.yields_number(operand),
             Expr::Unary(_, _) => true,
             Expr::Binary(_, _, _) => true,
             // Either arm may be the value, so both have to answer with a number.
-            Expr::Ternary(_, then, other) => {
-                Self::yields_number(then) && Self::yields_number(other)
-            }
-            // Every math function answers with a number — an integer of some
-            // width, a double, or the 1/0 of a classification.
-            Expr::Call(_, _) => true,
+            Expr::Ternary(_, then, other) => self.yields_number(then) && self.yields_number(other),
+            Expr::Call(name, _) => crate::expr_math::yields_number(self, name),
         }
     }
 
@@ -4226,7 +4222,7 @@ impl Compiler {
             // `Op::LogNot` — whose truthiness agrees with Tcl's on every number
             // — and anything that could be a string goes through `ext::BOOL`.
             Expr::Unary(UnOp::Not, operand)
-                if !Self::yields_number(operand) || Self::can_be_nan(operand) =>
+                if !self.yields_number(operand) || Self::can_be_nan(operand) =>
             {
                 // `numeric_operand` rather than `expr`: `!` refuses a NaN by
                 // naming it, and tclsh names an operand by what the script
@@ -4251,7 +4247,7 @@ impl Compiler {
                 self.emit(Op::Extended(ext::BIT_NOT, 1), 0);
                 Ok(())
             }
-            Expr::Unary(UnOp::Plus, operand) if !Self::yields_number(operand) => {
+            Expr::Unary(UnOp::Plus, operand) if !self.yields_number(operand) => {
                 self.expr(operand)?;
                 self.emit(Op::Extended(ext::UPLUS, 1), 0);
                 Ok(())

@@ -120,6 +120,14 @@ pub(crate) fn compile(c: &mut Compiler, name: &str, args: &[Expr]) -> Result<(),
     Ok(())
 }
 
+/// Whether a call to `name` answers with a number whatever it is given: every
+/// built-in function does but `abs`, which may answer with its argument as it was
+/// written. A procedure answers with whatever it returns.
+pub(crate) fn yields_number(c: &Compiler, name: &str) -> bool {
+    let builtin = FUNCTIONS.iter().any(|(n, _)| *n == name);
+    builtin && name != "abs" && !c.is_replaced(&format!("{COMMAND_NS}{name}"))
+}
+
 /// The namespace the functions are commands in, as a prefix of their names.
 const COMMAND_NS: &str = "tcl::mathfunc::";
 
@@ -396,12 +404,29 @@ pub(crate) fn extension(vm: &mut fusevm::VM, id: u16, arg: u8) -> Result<(), Str
     Ok(())
 }
 
+/// Whether `v` is a string spelling a number `abs` leaves alone: one above zero,
+/// a positive zero, or an integer zero written without a `-`.
+fn unchanged_by_abs(v: &Value) -> Result<bool, String> {
+    let Value::Str(text) = v else {
+        return Ok(false);
+    };
+    Ok(match number(v)? {
+        Num::Int(0) => !text.contains('-'),
+        Num::Int(i) => i > 0,
+        Num::Float(f) => !f.is_nan() && f.is_sign_positive(),
+        Num::Big(b) => b.sign() == num_bigint::Sign::Plus,
+    })
+}
+
 fn apply(name: &str, args: &[Value]) -> Result<Value, String> {
     // The one-argument functions that are plain C library calls on a double.
     if let Some(f) = unary_double(name) {
         return checked(f(double(&args[0])?));
     }
     match name {
+        // `ExprAbsFunc` answers with the argument itself where it changes nothing,
+        // so a string keeps its spelling: `tcl::mathfunc::abs 0x0` is `0x0`.
+        "abs" if unchanged_by_abs(&args[0])? => Ok(args[0].clone()),
         "abs" => match number(&args[0])? {
             Num::Int(i64::MIN) => Ok(from_big(-BigInt::from(i64::MIN))),
             Num::Int(i) => Ok(Value::Int(i.abs())),
