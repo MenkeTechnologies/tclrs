@@ -1057,7 +1057,7 @@ not cover.
 and the persistent native-code cache:
 
 ```toml
-fusevm = { version = "0.26.9", features = ["jit", "jit-disk-cache", "aot", "ffi"] }
+fusevm = { version = "0.26", features = ["jit", "jit-disk-cache", "aot", "ffi"] }
 ```
 
 | Feature | What it adds |
