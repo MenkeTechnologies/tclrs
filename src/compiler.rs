@@ -716,6 +716,18 @@ pub mod ext {
     pub const BLOCKED: u16 = CHANNEL_BASE + 11;
     /// `chan isbinary channelId`.
     pub const ISBINARY: u16 = CHANNEL_BASE + 12;
+    /// `fileevent channel event ?script?`.
+    pub const FILEEVENT: u16 = CHANNEL_BASE + 13;
+    /// `fcopy input output ?-size size? ?-command callback?`.
+    pub const FCOPY: u16 = CHANNEL_BASE + 14;
+    /// `chan pending mode channel`.
+    pub const PENDING: u16 = CHANNEL_BASE + 15;
+    /// `chan pipe`.
+    pub const PIPE: u16 = CHANNEL_BASE + 16;
+    /// `chan truncate channel ?length?`.
+    pub const TRUNCATE: u16 = CHANNEL_BASE + 17;
+    /// `socket ?-option value ...? ?host? port`.
+    pub const SOCKET: u16 = CHANNEL_BASE + 18;
     /// `namespace`, `variable` and `rename` ([`crate::cmd_namespace`]), and
     /// `source` and `tcl_findLibrary` ([`crate::cmd_source`]), which share a
     /// block because they are one feature: a namespace-aware `source`.

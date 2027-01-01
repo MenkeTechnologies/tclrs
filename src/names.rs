@@ -246,17 +246,27 @@ pub const CORPUS: &[Entry] = &[
     Entry {
         name: "fblocked",
         synopsis: "fblocked channel",
-        summary: "Whether the last input operation on the channel found less data than it asked for; always 0, since no channel here is non-blocking.",
+        summary: "Whether the last input operation on the channel found less data than it asked for.",
     },
     Entry {
         name: "fconfigure",
         synopsis: "fconfigure channel ?-option value ...?",
-        summary: "Read or set a channel's generic options: -translation, -encoding, -buffering, -buffersize, -blocking.",
+        summary: "Read or set a channel's options: -translation, -encoding, -profile, -eofchar, -buffering, -buffersize, -blocking, and its driver's own.",
+    },
+    Entry {
+        name: "fcopy",
+        synopsis: "fcopy input output ?-size size? ?-command callback?",
+        summary: "Copy from one channel to another and answer how much was moved; with -command, copy from the event loop and call the callback with the count.",
     },
     Entry {
         name: "file",
         synopsis: "file subcommand ?arg ...?",
         summary: "The path and filesystem ensemble; the path halves need nothing on disk.",
+    },
+    Entry {
+        name: "fileevent",
+        synopsis: "fileevent channel event ?script?",
+        summary: "Run the script from the event loop whenever the channel is readable or writable; an empty script removes it, and none answers the one in place.",
     },
     Entry {
         name: "flush",
@@ -416,7 +426,7 @@ pub const CORPUS: &[Entry] = &[
     Entry {
         name: "open",
         synopsis: "open fileName ?access? ?permissions?",
-        summary: "Open a file and return the channel's name. The command-pipeline form is refused.",
+        summary: "Open a file, or with a leading | a command pipeline, and return the channel's name.",
     },
     Entry {
         name: "package",
@@ -482,6 +492,11 @@ pub const CORPUS: &[Entry] = &[
         name: "set",
         synopsis: "set varName ?newValue?",
         summary: "Read or write a variable; yields its value. A procedure's variables are slots, a script's are VM globals.",
+    },
+    Entry {
+        name: "socket",
+        synopsis: "socket ?-myaddr addr? ?-myport myport? ?-async? host port",
+        summary: "Open a TCP connection as a channel; with -server command, listen instead and call the command with the channel, address and port of each connection.",
     },
     Entry {
         name: "source",

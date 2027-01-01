@@ -570,21 +570,10 @@ fn working_directory() -> Result<String, String> {
 
 // ── errors ───────────────────────────────────────────────────────────────
 
-/// `Tcl_PosixError`'s text for an errno — the C library's own `strerror`, which
-/// is where tclsh's wording comes from.
+/// `Tcl_PosixError`'s text for an errno.
 pub(crate) fn posix(error: &std::io::Error) -> String {
     match error.raw_os_error() {
-        // SAFETY: `strerror` returns a pointer to a static string for every
-        // errno value, and the result is copied before returning.
-        Some(code) => unsafe {
-            let text = libc::strerror(code);
-            if text.is_null() {
-                return "unknown error".to_string();
-            }
-            std::ffi::CStr::from_ptr(text)
-                .to_string_lossy()
-                .to_lowercase()
-        },
+        Some(code) => crate::errorcode::errno_text(code),
         None => error.to_string(),
     }
 }
@@ -614,8 +603,9 @@ pub(crate) fn extension(vm: &mut VM, id: u16, arg: u8) -> Result<(), String> {
         ext::PID => match words.first() {
             None => Value::Int(i64::from(std::process::id())),
             Some(name) => {
-                crate::cmd_channel::resolve(name)?;
-                Value::Str(Arc::new(String::new()))
+                let pids = crate::cmd_channel::pids(crate::cmd_channel::resolve(name)?);
+                let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
+                Value::Str(Arc::new(pids.join(" ")))
             }
         },
         ext::CD => {
@@ -833,6 +823,11 @@ pub(crate) fn stat_buf(path: &str, link: bool) -> Result<std::fs::Metadata, Stri
         std::fs::metadata(path)
     };
     meta.map_err(|e| could_not_read(path, &e))
+}
+
+/// What `fconfigure -stat` answers for an open file.
+pub(crate) fn stat_list(m: &std::fs::Metadata) -> String {
+    crate::list::join(&stat_fields(m, false))
 }
 
 /// `StoreStatData` (`generic/tclCmdAH.c:2373`): the fields in its order, as

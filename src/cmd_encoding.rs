@@ -433,19 +433,7 @@ fn convert(vm: &mut VM, flags: u8) -> Result<(), String> {
     let profile_word = to_tcl_string(&vm.pop());
 
     let profile = if flags & ARG_PROFILE != 0 {
-        // Not prefix-matched, unlike the option names: measured, `-profile s`
-        // is refused where `-prof tcl8` is accepted.
-        match PROFILES.iter().position(|p| *p == profile_word) {
-            Some(0) => Profile::Replace,
-            Some(1) => Profile::Strict,
-            Some(2) => Profile::Tcl8,
-            _ => {
-                return Err(format!(
-                    "bad profile name \"{profile_word}\": must be {}",
-                    listing(PROFILES)
-                ))
-            }
-        }
+        Profile::named(&profile_word)?
     } else {
         // tclsh 9.0.4's default for this command, both in its source
         // (`int profile = TCL_ENCODING_PROFILE_STRICT`, tclCmdAH.c:452) and
@@ -529,10 +517,34 @@ fn as_bytes(text: &str) -> Result<Vec<u8>, String> {
 
 /// How a conversion error is dealt with: `TCL_ENCODING_PROFILE_*`.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Profile {
+pub(crate) enum Profile {
     Tcl8,
     Strict,
     Replace,
+}
+
+impl Profile {
+    /// `TclEncodingProfileNameToId`. Not prefix-matched, unlike the option
+    /// names: measured, `-profile s` is refused where `-prof tcl8` is accepted.
+    pub(crate) fn named(word: &str) -> Result<Profile, String> {
+        match word {
+            "replace" => Ok(Profile::Replace),
+            "strict" => Ok(Profile::Strict),
+            "tcl8" => Ok(Profile::Tcl8),
+            _ => Err(format!(
+                "bad profile name \"{word}\": must be {}",
+                listing(PROFILES)
+            )),
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Profile::Replace => "replace",
+            Profile::Strict => "strict",
+            Profile::Tcl8 => "tcl8",
+        }
+    }
 }
 
 /// U+FFFD, `UNICODE_REPLACE_CHAR`.
@@ -622,47 +634,52 @@ pub(crate) fn static_name(name: &str) -> Option<&'static str> {
     names().into_iter().find(|candidate| *candidate == name)
 }
 
-/// What a channel does with a sequence its encoding cannot represent.
-///
-/// `strict`, because that is a channel's profile in tclsh 9.0.4 — measured,
-/// `fconfigure $f -profile` on a freshly opened channel answers `strict` — and
-/// because it is what this frontend's channel layer already *reports* for the
-/// option it refuses to set. A strict channel raises rather than substituting,
-/// which is why both functions below can fail.
-///
-/// Note that the `utf-8` and `iso8859-1` arms of [`crate::cmd_channel`] predate
-/// this and still substitute; only the encodings that reach this module are
-/// strict. Making the other two strict would change what a channel does with a
-/// bad byte, which belongs with the channel layer rather than here.
-const CHANNEL_PROFILE: Profile = Profile::Strict;
-
 /// The message `Tcl_ReadChars` produces from `EILSEQ`, without the `error
 /// reading "channel": ` the channel layer puts in front of it.
 pub(crate) const ILLEGAL_SEQUENCE: &str = "invalid or incomplete multibyte or wide character";
 
-/// Decode as much of a channel's pending bytes as is complete.
-///
-/// The answer is the text and how many bytes it consumed; the rest is an
-/// incomplete sequence the channel holds until more arrives, which is what
-/// `TCL_CONVERT_MULTIBYTE` means when `TCL_ENCODING_END` is not set.
-pub(crate) fn stream_decode(name: &str, src: &[u8]) -> Result<(String, usize), String> {
-    let encoding = lookup(name)?;
-    let whole = src.len() - incomplete_tail(&encoding, src);
-    let (text, stop) = to_utf(&encoding, &src[..whole], CHANNEL_PROFILE)?;
-    if stop.is_some() {
-        return Err(ILLEGAL_SEQUENCE.to_string());
-    }
-    Ok((text, whole))
+/// What [`stream_decode`] made of a channel's bytes.
+pub(crate) struct Decoded {
+    pub text: String,
+    /// How many bytes `text` spells.
+    pub bytes: usize,
+    /// The bytes after them are no character, and the profile is `strict`.
+    pub illegal: bool,
 }
 
-/// Encode a channel's text.
-pub(crate) fn stream_encode(name: &str, text: &str) -> Result<Vec<u8>, String> {
+/// Decode as much of a channel's pending bytes as is complete.
+///
+/// What is left over is an incomplete sequence the channel holds until more
+/// arrives, which is what `TCL_CONVERT_MULTIBYTE` means when `TCL_ENCODING_END`
+/// is not set; with `end` set it is a character like any other.
+pub(crate) fn stream_decode(
+    name: &str,
+    profile: Profile,
+    src: &[u8],
+    end: bool,
+) -> Result<Decoded, String> {
     let encoding = lookup(name)?;
-    let (bytes, stop) = from_utf(&encoding, text, CHANNEL_PROFILE);
-    if stop.is_some() {
-        return Err(ILLEGAL_SEQUENCE.to_string());
-    }
-    Ok(bytes)
+    let whole = match end {
+        true => src.len(),
+        false => src.len() - incomplete_tail(&encoding, src),
+    };
+    let (text, stop) = to_utf(&encoding, &src[..whole], profile)?;
+    Ok(Decoded {
+        text,
+        bytes: stop.unwrap_or(whole),
+        illegal: stop.is_some(),
+    })
+}
+
+/// Encode a channel's text, up to a character the encoding does not have under
+/// the `strict` profile; the second half of the answer is whether there was one.
+pub(crate) fn stream_encode(
+    name: &str,
+    profile: Profile,
+    text: &str,
+) -> Result<(Vec<u8>, bool), String> {
+    let (bytes, stop) = from_utf(&lookup(name)?, text, profile);
+    Ok((bytes, stop.is_some()))
 }
 
 /// How many bytes at the end of `src` are the start of a character whose rest

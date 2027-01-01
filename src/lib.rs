@@ -35,6 +35,7 @@ pub mod cmd_clock;
 pub mod cmd_encoding;
 pub mod cmd_file;
 mod cmd_file_fs;
+mod cmd_fileevent;
 /// `info` — what the interpreter knows about itself.
 pub mod cmd_info;
 pub mod cmd_interp;
@@ -49,6 +50,7 @@ pub mod cmd_process;
 pub mod cmd_scan;
 /// `uplevel`, `upvar`, `variable` and `apply` — reaching another scope.
 pub mod cmd_scope;
+mod cmd_socket;
 pub mod cmd_source;
 pub mod cmd_string;
 /// `subst` — the substitution rules applied to a value.

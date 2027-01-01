@@ -2412,7 +2412,7 @@ fn words(value: &str) -> Result<Vec<String>, TclError> {
 }
 
 /// `Tcl_GetBooleanFromObj`'s reading of `-prefixes`.
-fn boolean(value: &str) -> Result<bool, TclError> {
+pub(crate) fn boolean(value: &str) -> Result<bool, TclError> {
     match value.to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" | "t" | "y" | "tr" | "tru" | "ye" => Ok(true),
         "0" | "false" | "no" | "off" | "f" | "n" | "fa" | "fal" | "fals" | "of" => Ok(false),

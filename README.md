@@ -427,7 +427,7 @@ assert_eq!(tclrs::run_program(src, "ab\ncd\n")?, "AB\nCD\n");
 | Associative data | `array` — `anymore`, `donesearch`, `exists`, `for`, `get`, `names` (`-exact`, `-glob`, `-regexp`), `nextelement`, `set`, `size`, `startsearch`, `unset`; `parray` (the library procedure, with an optional pattern); `dict` — `append`, `create`, `exists`, `filter` (`key`, `value` and `script`), `for`, `get`, `getdef`, `getwithdefault`, `incr`, `keys`, `lappend`, `map`, `merge`, `remove`, `replace`, `set`, `size`, `unset`, `update`, `values`, `with` |
 | Regular expressions | `regexp`, `regsub` — with `-nocase`, `-all`, `-inline`, `-indices`, `-line`, `-lineanchor`, `-linestop`, `-expanded`, `-start`, `regsub -command` and `--`; `switch -regexp` (with `-matchvar` and `-indexvar`), `lsearch -regexp` and `array names -regexp` take one too |
 | Strings | `format`, `scan`, and the `string` ensemble — `cat`, `compare`, `equal`, `first`, `last`, `index`, `insert`, `is`, `length`, `map`, `match`, `range`, `repeat`, `replace`, `reverse`, `tolower`, `totitle`, `toupper`, `trim`, `trimleft`, `trimright`, `wordend`, `wordstart`; `tcl::prefix` — `match` (with `-exact`, `-message`, `-error`), `all`, `longest` |
-| Channels | `fblocked`, `chan` (`blocked`, `close`, `configure`, `eof`, `flush`, `gets`, `isbinary`, `names`, `puts`, `read`, `seek`, `tell`), `open`, `close`, `gets`, `read`, `flush`, `eof`, `seek`, `tell`, `fconfigure`, and `puts` to a channel; `stdin`, `stdout` and `stderr`; `pid` |
+| Channels | `fblocked`, `chan` (`blocked`, `close`, `configure`, `copy`, `eof`, `event`, `flush`, `gets`, `isbinary`, `names`, `pending`, `pipe`, `puts`, `read`, `seek`, `tell`, `truncate`), `open` (files and `\|command` pipelines), `socket`, `fileevent`, `fcopy`, `close`, `gets`, `read`, `flush`, `eof`, `seek`, `tell`, `fconfigure`, and `puts` to a channel; `stdin`, `stdout` and `stderr`; `pid` |
 | Math functions | A procedure defined under `tcl::mathfunc` — the global one or the current namespace's — extends or replaces them, and each is callable as the command `tcl::mathfunc::name`. The whole of `mathfunc(n)` inside `expr`: `abs`, `acos`, `asin`, `atan`, `atan2`, `bool`, `ceil`, `cos`, `cosh`, `double`, `entier`, `exp`, `floor`, `fmod`, `hypot`, `int`, `isfinite`, `isinf`, `isnan`, `isnormal`, `isqrt`, `issubnormal`, `isunordered`, `log`, `log10`, `max`, `min`, `pow`, `rand`, `round`, `sin`, `sinh`, `sqrt`, `srand`, `tan`, `tanh`, `wide` |
 | Math operators | The whole of `mathop(n)`: the `expr` operators as commands of `::tcl::mathop` — `+`, `-`, `*`, `/`, `%`, `**`, `&`, `\|`, `^`, `~`, `!`, `<<`, `>>`, `<`, `<=`, `>`, `>=`, `==`, `!=`, `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `in`, `ni` — with tclsh's argument shapes (identities for none, right-grouped `**`, chained comparisons that stop at the deciding pair), under either spelling of the namespace, through a computed name, and as bare operators after `namespace import ::tcl::mathop::*` |
 | Time | `clock` — `seconds`, `milliseconds`, `microseconds`, `clicks`, `format`, `scan` (free-form, and with `-format`), `add`; `-gmt`, `-timezone` (a numeric offset or any zone with a `TZif` file) and the root locale |
@@ -865,8 +865,8 @@ Both are reproduced.
 `fconfigure -encoding` takes the same set, through the same tables, and a
 character split across two reads is still one character — the channel holds an
 incomplete sequence until the rest arrives, which is what
-`TCL_CONVERT_MULTIBYTE` means. A channel's profile is `strict`, as tclsh's is,
-so a byte sequence it cannot decode or a character it cannot encode is `error
+`TCL_CONVERT_MULTIBYTE` means. A channel's profile is `strict` unless
+`-profile` changes it, so a byte sequence it cannot decode or a character it cannot encode is `error
 reading "fileN": invalid or incomplete multibyte or wide character` rather than
 a substitution.
 
@@ -935,8 +935,7 @@ value does. [`BUGS.md`](BUGS.md) is the ledger.
 | `info` subcommands that need machinery this frontend has none of: `cmdcount`, `cmdtype`, `consts`, `constant`, `loaded` | `info cmdcount is not supported yet` |
 | `info library` — a raise rather than a refusal, carrying tclsh's own message for an interpreter with no script library, which this one permanently is | `no library has been specified for Tcl` |
 | `vwait` on more than one variable, and its `-timeout` / `-readable` / `-writable` / `-all` options | `"vwait" takes at most one variable name in this phase` |
-| `open \|command` — the pipeline form | `opening a command pipeline is not implemented in this frontend; …` |
-| A channel encoding `encoding names` does not list; `fconfigure -blocking 0`; `fconfigure -eofchar` and `-profile` when set; half-closing a read-write channel | `unknown encoding "iso2022-jp"` |
+| A channel encoding `encoding names` does not list | `unknown encoding "iso2022-jp"` |
 | The escape-sequence encodings `iso2022`, `iso2022-jp` and `iso2022-kr`. These are state machines with a file format of their own, not tables, and they are absent from `encoding names` so a script can see that before it converts | `encoding: the escape-sequence encoding "iso2022-jp" is not supported yet; …` |
 | A decode whose result would be an unpaired surrogate, which only `-profile tcl8` produces. tclsh's strings can hold one and this frontend's cannot, so the code point is named rather than substituted | `encoding convertfrom: the tcl8 profile decodes this input to the lone surrogate U+D800, which a string in this frontend cannot hold` |
 | A non-literal option *name* in `encoding convertfrom` / `convertto` (`encoding convertfrom $opt tcl8 …`). Which argument is an option is decided by their count, which is known while compiling; which option it is, is not | the word is refused where a literal is required |

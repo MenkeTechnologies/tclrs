@@ -17,14 +17,15 @@
 //!   run, and standard output is the command's value.
 
 use std::fs::File;
-use std::io::{Read, Write};
-use std::os::fd::FromRawFd;
+use std::io::{Read, Seek, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Instant;
 
 use fusevm::{Op, Value, VM};
 
+use crate::cmd_channel::{Device, TCL_READABLE};
 use crate::compiler::{CompileError, Compiler};
 use crate::parser::Word;
 use crate::runtime::{to_tcl_string, Output, Shared, TclError};
@@ -295,22 +296,7 @@ struct Plan {
 
 const WRONG_ARGS: &str = "wrong # args: should be \"exec ?-option ...? arg ?arg ...?\"";
 
-fn io_message(error: &std::io::Error) -> String {
-    match error.raw_os_error() {
-        // SAFETY: `strerror` returns a pointer to a static string for every
-        // errno value, and the result is copied before returning.
-        Some(code) => unsafe {
-            let text = libc::strerror(code);
-            if text.is_null() {
-                return "unknown error".to_string();
-            }
-            std::ffi::CStr::from_ptr(text)
-                .to_string_lossy()
-                .to_lowercase()
-        },
-        None => error.to_string(),
-    }
-}
+use crate::cmd_file::posix as io_message;
 
 /// Split the argument words into stages and redirections, as
 /// `TclCreatePipeline` does: an operator may carry its operand in the same
@@ -531,7 +517,7 @@ fn read_channel(name: &str) -> Result<String, TclError> {
 }
 
 /// A pipe's two ends as owned files.
-fn pipe() -> Result<(File, File), TclError> {
+pub(crate) fn pipe() -> Result<(File, File), TclError> {
     let mut fds = [0i32; 2];
     // SAFETY: `fds` is a two-element array, as `pipe(2)` requires.
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
@@ -583,6 +569,274 @@ fn signal_names(signal: i32) -> (String, String) {
     (name.to_string(), msg.to_string())
 }
 
+/// Start a pipeline's processes, left to right. `out` and `err` are the write
+/// ends of whatever collects the last command's standard output and every
+/// command's standard error, where `plan` has something collect them; they are
+/// duplicated into the children, and the caller's copies must go before the
+/// other ends can see end of file.
+fn start(
+    plan: &Plan,
+    stdin: Stdio,
+    out: Option<&File>,
+    err: Option<&File>,
+) -> Result<Vec<Child>, TclError> {
+    let dup = |file: &File| -> Result<File, TclError> {
+        file.try_clone().map_err(|e| {
+            TclError::plain(format!("couldn't duplicate descriptor: {}", io_message(&e)))
+        })
+    };
+    let to = |file: Option<&File>| -> Result<Stdio, TclError> {
+        Ok(match file {
+            Some(file) => Stdio::from(dup(file)?),
+            None => Stdio::inherit(),
+        })
+    };
+    let last_out = match &plan.stdout {
+        Sink::File(f) => Some(f),
+        Sink::Capture | Sink::Channel(_) => out,
+        _ => None,
+    };
+    let mut children: Vec<Child> = Vec::new();
+    let mut input = Some(stdin);
+    let last = plan.stages.len() - 1;
+    for (n, stage) in plan.stages.iter().enumerate() {
+        let mut cmd = Command::new(&stage.argv[0]);
+        cmd.args(&stage.argv[1..]);
+        cmd.stdin(input.take().unwrap_or_else(Stdio::null));
+        let mut merged_to_pipe = None;
+        if n == last {
+            cmd.stdout(to(last_out)?);
+        } else {
+            let (r, w) = pipe()?;
+            if stage.stderr_to_pipe {
+                merged_to_pipe = Some(dup(&w)?);
+            }
+            cmd.stdout(Stdio::from(w));
+            input = Some(Stdio::from(r));
+        }
+        match merged_to_pipe {
+            Some(w) => cmd.stderr(Stdio::from(w)),
+            None => cmd.stderr(match &plan.stderr {
+                Sink::Capture | Sink::Channel(_) => to(err)?,
+                Sink::File(f) => to(Some(f))?,
+                // Only the last command's output is where `2>@1` sends errors.
+                Sink::ToStdout if n == last => to(last_out)?,
+                Sink::ToStdout | Sink::Inherit => Stdio::inherit(),
+            }),
+        };
+        match cmd.spawn() {
+            Ok(child) => children.push(child),
+            Err(e) => {
+                for child in &mut children {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                return Err(TclError::plain(format!(
+                    "couldn't execute \"{}\": {}",
+                    stage.argv[0],
+                    io_message(&e)
+                )));
+            }
+        }
+    }
+    Ok(children)
+}
+
+/// Wait for a pipeline's processes, in order. What the last one that failed
+/// came to: its `-errorcode`, and the message that stands in for an error
+/// output that says nothing (`TclCleanupChildren`).
+fn wait_all(children: &mut [Child]) -> Result<Option<(String, String)>, TclError> {
+    use std::os::unix::process::ExitStatusExt;
+    let mut failure = None;
+    for child in children {
+        let pid = child.id();
+        let status = child.wait().map_err(|e| {
+            TclError::plain(format!(
+                "error waiting for process to exit: {}",
+                io_message(&e)
+            ))
+        })?;
+        if let Some(signal) = status.signal() {
+            let (name, text) = signal_names(signal);
+            let code = crate::list::join(&[
+                "CHILDKILLED".to_string(),
+                pid.to_string(),
+                name,
+                text.clone(),
+            ]);
+            failure = Some((code, format!("child killed: {text}")));
+        } else if let Some(code) = status.code().filter(|code| *code != 0) {
+            failure = Some((
+                format!("CHILDSTATUS {pid} {code}"),
+                "child process exited abnormally".to_string(),
+            ));
+        }
+    }
+    Ok(failure)
+}
+
+// ── command channels ─────────────────────────────────────────────────────
+
+/// A command pipeline behind a channel (`PipeState`, `unix/tclUnixPipe.c`).
+struct Pipeline {
+    /// The last command's standard output.
+    from: Option<File>,
+    /// The first command's standard input.
+    to: Option<File>,
+    /// What the commands wrote to standard error, unless it went elsewhere.
+    errors: Option<File>,
+    children: Vec<Child>,
+}
+
+impl Device for Pipeline {
+    fn type_name(&self) -> &str {
+        "pipe"
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, String> {
+        match &mut self.from {
+            Some(f) => f.read(buf).map_err(|e| io_message(&e)),
+            None => Ok(0),
+        }
+    }
+
+    fn write(&mut self, buf: &[u8]) -> Result<usize, String> {
+        match &mut self.to {
+            Some(f) => f.write(buf).map_err(|e| io_message(&e)),
+            None => Err(crate::errorcode::errno_text(libc::EBADF)),
+        }
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        (self.from, self.to) = (None, None);
+        Ok(())
+    }
+
+    fn close_side(&mut self, direction: i32) -> Result<(), String> {
+        match direction {
+            TCL_READABLE => self.from = None,
+            _ => self.to = None,
+        }
+        Ok(())
+    }
+
+    fn handle(&self, direction: i32) -> Option<isize> {
+        let end = match direction {
+            TCL_READABLE => &self.from,
+            _ => &self.to,
+        };
+        end.as_ref().map(|f| f.as_raw_fd() as isize)
+    }
+
+    fn set_blocking(&mut self, on: bool) -> Result<(), String> {
+        for end in [&self.from, &self.to].into_iter().flatten() {
+            crate::cmd_channel::set_descriptor_blocking(end.as_raw_fd(), on)?;
+        }
+        Ok(())
+    }
+
+    fn pids(&self) -> Vec<u32> {
+        self.children.iter().map(Child::id).collect()
+    }
+
+    /// `PipeClose2Proc`: a channel that does not block leaves its processes to
+    /// themselves.
+    fn outcome(&mut self, waits: bool) -> Result<(), TclError> {
+        if !waits {
+            return Ok(());
+        }
+        let failure = wait_all(&mut self.children)?;
+        let mut said = Vec::new();
+        if let Some(errors) = &mut self.errors {
+            let _ = errors.rewind();
+            let _ = errors.read_to_end(&mut said);
+        }
+        let said = String::from_utf8_lossy(&said);
+        let said = said.strip_suffix('\n').unwrap_or(&said);
+        let (code, message) = match failure {
+            Some((code, message)) => (code, message),
+            None if said.is_empty() => return Ok(()),
+            None => ("NONE".to_string(), String::new()),
+        };
+        let mut e = TclError::plain(if said.is_empty() { &message } else { said });
+        e.errorcode = Some(code);
+        Err(e)
+    }
+}
+
+/// `Tcl_OpenCommandChannel`: the device of `open |command`, and the descriptor
+/// its channel is named after. Where the command line sends neither its output
+/// nor its input anywhere, they are the channel's.
+pub(crate) fn open_pipeline(
+    words: &[String],
+    readable: bool,
+    writable: bool,
+) -> Result<(Box<dyn Device>, i32), String> {
+    let started = || -> Result<(Box<dyn Device>, i32), TclError> {
+        if words.is_empty() {
+            return Err(TclError::plain("illegal use of | or |& in command"));
+        }
+        let plan = parse(words)?;
+        crate::cmd_channel::flush_all();
+        let (stdin, to) = match &plan.stdin {
+            Source::Inherit if writable => {
+                let (read, write) = pipe()?;
+                (Stdio::from(read), Some(write))
+            }
+            Source::Inherit => (Stdio::inherit(), None),
+            Source::File(f) => (
+                Stdio::from(f.try_clone().map_err(|e| TclError::plain(io_message(&e)))?),
+                None,
+            ),
+            Source::Text(bytes) => (Stdio::from(text_file(bytes)?), None),
+        };
+        let (from, out) = match readable {
+            true => pipe().map(|(read, write)| (Some(read), Some(write)))?,
+            false => (None, None),
+        };
+        let errors = match plan.stderr {
+            Sink::Capture => Some(text_file(&[])?),
+            _ => None,
+        };
+        let children = start(&plan, stdin, out.as_ref(), errors.as_ref())?;
+        // Refused once the commands run, which they go on doing.
+        let redirected = |message: &str| {
+            let code = "TCL OPERATION EXEC BADREDIRECT";
+            Err(TclError::plain(crate::runtime::coded(code, message)))
+        };
+        if readable && !matches!(plan.stdout, Sink::Capture) {
+            return redirected("can't read output from command: standard output was redirected");
+        }
+        if writable && !matches!(plan.stdin, Source::Inherit) {
+            return redirected("can't write input to command: standard input was redirected");
+        }
+        let fd = from.as_ref().or(to.as_ref()).or(errors.as_ref());
+        let fd = fd.map_or(-1, AsRawFd::as_raw_fd);
+        Ok((
+            Box::new(Pipeline {
+                from,
+                to,
+                errors,
+                children,
+            }),
+            fd,
+        ))
+    };
+    started().map_err(|e| match &e.errorcode {
+        Some(code) => crate::runtime::coded(code, &e.msg),
+        None => e.msg,
+    })
+}
+
+/// A nameless file holding `bytes`, positioned at its start.
+fn text_file(bytes: &[u8]) -> Result<File, TclError> {
+    let (mut file, _) = crate::cmd_file_fs::open_temporary("", false).map_err(TclError::plain)?;
+    file.write_all(bytes)
+        .and_then(|()| file.rewind())
+        .map_err(|e| TclError::plain(io_message(&e)))?;
+    Ok(file)
+}
+
 /// Run `words` as `exec` does and answer the command's value.
 fn exec(words: &[String], out: &Output) -> Result<String, TclError> {
     let mut plan = parse(words)?;
@@ -597,7 +851,7 @@ fn exec(words: &[String], out: &Output) -> Result<String, TclError> {
 
     // Standard input of the first stage.
     let mut stdin_writer: Option<(File, Vec<u8>)> = None;
-    let first_stdin = match plan.stdin {
+    let first_stdin = match std::mem::replace(&mut plan.stdin, Source::Inherit) {
         Source::Inherit => Stdio::inherit(),
         Source::File(f) => Stdio::from(f),
         Source::Text(bytes) => {
@@ -627,119 +881,12 @@ fn exec(words: &[String], out: &Output) -> Result<String, TclError> {
         (None, None)
     };
 
-    let dup = |file: &File| -> Result<File, TclError> {
-        file.try_clone().map_err(|e| {
-            TclError::plain(format!("couldn't duplicate descriptor: {}", io_message(&e)))
-        })
-    };
-    let mut children: Vec<Child> = Vec::new();
-    let mut previous_out: Option<File> = None;
-    let last = plan.stages.len() - 1;
-    let mut first_in = Some(first_stdin);
-    let mut spawn_error: Option<TclError> = None;
-    let mut stage_stdout_for_err: Option<File> = None;
-
-    for (n, stage) in plan.stages.iter().enumerate() {
-        let mut cmd = Command::new(&stage.argv[0]);
-        cmd.args(&stage.argv[1..]);
-        // Input: the previous stage's pipe, or the pipeline's own source.
-        match (n, previous_out.take()) {
-            (0, _) => {
-                cmd.stdin(first_in.take().unwrap_or_else(Stdio::inherit));
-            }
-            (_, Some(pipe_read)) => {
-                cmd.stdin(Stdio::from(pipe_read));
-            }
-            (_, None) => {
-                cmd.stdin(Stdio::null());
-            }
-        }
-        // Output.
-        let mut merged_to_pipe: Option<File> = None;
-        if n == last {
-            match &plan.stdout {
-                Sink::Capture if capture_out => {
-                    let w = out_write.as_ref().expect("capture pipe");
-                    cmd.stdout(Stdio::from(dup(w)?));
-                    stage_stdout_for_err = Some(dup(w)?);
-                }
-                Sink::Channel(_) => {
-                    let w = out_write.as_ref().expect("channel pipe");
-                    cmd.stdout(Stdio::from(dup(w)?));
-                    stage_stdout_for_err = Some(dup(w)?);
-                }
-                Sink::File(f) => {
-                    cmd.stdout(Stdio::from(dup(f)?));
-                    stage_stdout_for_err = Some(dup(f)?);
-                }
-                _ => {
-                    cmd.stdout(Stdio::inherit());
-                }
-            }
-        } else {
-            let (r, w) = pipe()?;
-            if stage.stderr_to_pipe {
-                merged_to_pipe = Some(dup(&w)?);
-            }
-            cmd.stdout(Stdio::from(w));
-            previous_out = Some(r);
-        }
-        // Error.
-        if let Some(w) = merged_to_pipe {
-            cmd.stderr(Stdio::from(w));
-        } else {
-            match &plan.stderr {
-                Sink::Capture if capture_err => {
-                    let w = err_write.as_ref().expect("capture pipe");
-                    cmd.stderr(Stdio::from(dup(w)?));
-                }
-                Sink::Channel(_) => {
-                    let w = err_write.as_ref().expect("channel pipe");
-                    cmd.stderr(Stdio::from(dup(w)?));
-                }
-                Sink::File(f) => {
-                    cmd.stderr(Stdio::from(dup(f)?));
-                }
-                Sink::ToStdout => match &stage_stdout_for_err {
-                    Some(w) => {
-                        cmd.stderr(Stdio::from(dup(w)?));
-                    }
-                    None => {
-                        cmd.stderr(Stdio::inherit());
-                    }
-                },
-                Sink::Inherit | Sink::Capture => {
-                    cmd.stderr(Stdio::inherit());
-                }
-            }
-        }
-        match cmd.spawn() {
-            Ok(child) => children.push(child),
-            Err(e) => {
-                spawn_error = Some(TclError::plain(format!(
-                    "couldn't execute \"{}\": {}",
-                    stage.argv[0],
-                    io_message(&e)
-                )));
-                break;
-            }
-        }
-    }
+    let started = start(&plan, first_stdin, out_write.as_ref(), err_write.as_ref());
     // The parent's copies of the write ends must go, or the readers never see
     // end of file.
     drop(out_write);
     drop(err_write);
-    drop(stage_stdout_for_err);
-    drop(previous_out);
-    drop(first_in);
-
-    if let Some(e) = spawn_error {
-        for child in &mut children {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        return Err(e);
-    }
+    let mut children = started?;
 
     if plan.background {
         let pids: Vec<String> = children.iter().map(|c| c.id().to_string()).collect();
@@ -765,20 +912,7 @@ fn exec(words: &[String], out: &Output) -> Result<String, TclError> {
     let out_thread = reader(out_read);
     let err_thread = reader(err_read);
 
-    // Statuses in pipeline order.
-    let mut statuses = Vec::with_capacity(children.len());
-    for child in &mut children {
-        let pid = child.id();
-        match child.wait() {
-            Ok(status) => statuses.push((pid, status)),
-            Err(e) => {
-                return Err(TclError::plain(format!(
-                    "error waiting for process to exit: {}",
-                    io_message(&e)
-                )))
-            }
-        }
-    }
+    let failure = wait_all(&mut children)?;
     if let Some(w) = writer {
         let _ = w.join();
     }
@@ -803,26 +937,7 @@ fn exec(words: &[String], out: &Output) -> Result<String, TclError> {
         error_text = stderr_text;
     }
 
-    use std::os::unix::process::ExitStatusExt;
-    let mut errorcode: Option<String> = None;
-    let mut message: Option<String> = None;
-    for (pid, status) in &statuses {
-        if let Some(signal) = status.signal() {
-            let (name, text) = signal_names(signal);
-            errorcode = Some(crate::list::join(&[
-                "CHILDKILLED".to_string(),
-                pid.to_string(),
-                name,
-                text.clone(),
-            ]));
-            message = Some(format!("child killed: {text}"));
-        } else if let Some(code) = status.code() {
-            if code != 0 {
-                errorcode = Some(format!("CHILDSTATUS {pid} {code}"));
-                message = Some("child process exited abnormally".to_string());
-            }
-        }
-    }
+    let (errorcode, message) = failure.unzip();
 
     if !plan.keep_newline {
         if result.ends_with('\n') {

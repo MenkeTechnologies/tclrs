@@ -500,9 +500,9 @@ approximated, and nothing is silently mis-run.
   reference count, the encoding, the end-of-line translation, the buffering
   mode and the end-of-file rule — with one driver per channel
   (`src/cmd_channel.rs`). `open`, `close`, `gets`, `read`, `puts` to a channel,
-  `flush`, `eof`, `seek`, `tell` and `fconfigure`, plus `stdin`, `stdout` and
-  `stderr`. A file channel's name is `file` followed by its descriptor number,
-  as `unix/tclUnixChan.c:1845` builds it. `-translation` takes `auto`, `binary`,
+  `flush`, `eof`, `seek`, `tell`, `fconfigure`, `fcopy`, `fileevent` and
+  `socket`, plus `stdin`, `stdout` and `stderr`. A file channel's name is
+  `file` followed by its descriptor number, as `unix/tclUnixChan.c:1845` builds it. `-translation` takes `auto`, `binary`,
   `cr`, `lf`, `crlf` and `platform` on each side independently; `-encoding`
   takes every name `encoding names` lists, through the tables in
   `src/cmd_encoding.rs`, holding an incomplete multi-byte sequence until the
@@ -512,7 +512,13 @@ approximated, and nothing is silently mis-run.
   the POSIX list form (`{WRONLY CREAT TRUNC}`, `APPEND`, `BINARY`, `EXCL`,
   `NOCTTY`, `NONBLOCK`) with tclsh's wording for each malformed one, handed to
   open(2) as written; its `permissions` word takes a legacy octal `0NNN` and
-  otherwise any Tcl integer, as `Tcl_OpenObjCmd` does.
+  otherwise any Tcl integer, as `Tcl_OpenObjCmd` does. Input is decoded as it
+  is taken, so `-encoding`, `-translation`, `-profile` and `-eofchar` may change
+  in the middle of a buffer and `tell` is where the next character starts.
+  `open |command` is a pipeline behind a channel (`src/cmd_process.rs`), whose
+  `close` waits for it and reports its exit status and standard error; `socket`
+  is TCP, client and server (`src/cmd_socket.rs`); `fileevent` and `fcopy
+  -command` are served by the event loop (`src/cmd_fileevent.rs`).
   The C side is `src/tk/channel.rs`: thirty-seven `TclStubs` slots including
   `Tcl_CreateChannel`, which takes a `Tcl_ChannelType` — Tk's own table of
   driver procs — and calls into it thereafter.
@@ -683,29 +689,16 @@ approximated, and nothing is silently mis-run.
   as `string is wordchar` does. Measured against tclsh: `a²b` is three words
   because U+00B2 is `No` and not `Nd`, and `a‿b` is one because U+203F is `Pc` —
   neither is derivable from what Rust's standard library exposes.
-- **Command pipelines and sockets.** `open |command` is refused rather than
-  read as a file whose name begins with a pipe, and there is no socket driver,
-  so `Tcl_OpenCommandChannel` and `Tcl_MakeTcpClientChannel` have no body.
-- **`chan` subcommands without a driver or event source.** `blocked`, `close`,
-  `configure`, `eof`, `flush`, `gets`, `isbinary`, `names`, `puts`, `read`, `seek` and `tell`
-  are the standalone commands under `chan`, with `chan`'s own usage wording;
-  `copy`, `create`, `event`, `pending`, `pipe`, `pop`, `postevent`, `push` and
-  `truncate` are refused as `chan X is not supported yet`. `chan names` lists the
+- **Channel drivers written in Tcl.** `chan create`, `postevent`, `push` and
+  `pop` are refused as `chan X is not supported yet`. `chan names` lists the
   standard channels first and the rest in the order they were opened, where
   tclsh's order is a hash table's.
 - **Stacked channels.** `Tcl_StackChannel` (`generic/tclIO.c:1796`) puts one
   driver on top of another and is what `zlib push` and `tls` are built from;
   every `topChanPtr` / `bottomChanPtr` hop in `tclIO.c` exists for it. There is
   one driver per channel here, and the four stacking slots are traps.
-- **Non-blocking channels.** `fconfigure -blocking 0` is refused rather than
-  accepted and ignored: a channel that reports itself non-blocking and then
-  blocks is worse than one that says it cannot. Background flushing and the
-  `BG_FLUSH_SCHEDULED` machinery go with it.
-- **`fconfigure -eofchar` and `-profile`,** which are reported at their defaults
-  and refused when set. `-profile strict` is the default a channel reports and
-  the one the encodings in `src/cmd_encoding.rs` are used at, so a byte sequence
-  a channel cannot decode is an error rather than a substitution; the `utf-8` and
-  `iso8859-1` arms of `src/cmd_channel.rs` predate that and still substitute.
+- **Output that a closed non-blocking channel still holds.** `close` writes it
+  before it returns, where tclsh goes on writing it from the event loop.
 - **The escape-sequence encodings `iso2022`, `iso2022-jp` and `iso2022-kr`.**
   These are not tables but state machines, with a second `.enc` file format of
   their own (`LoadEscapeEncoding`) and conversion procs to match. They are
@@ -724,11 +717,6 @@ approximated, and nothing is silently mis-run.
   *which* option a word names is not, so `encoding convertfrom $opt tcl8 utf-8 x`
   is refused where a literal is required. The option's *value*, the encoding and
   the data may all be computed.
-- **Half-closing a read-write channel.** `close $chan read` on a channel with
-  both sides open needs a driver whose `close2Proc` honours `TCL_CLOSE_READ`
-  (`generic/tcl.h:1369-1370`), and no device here has one — tclsh's own file
-  driver has not either. `close $chan read` on a channel that only has a read
-  side is a plain close, as it is in tclsh.
 - **`foreach` and `dict for` reach no tier in any spelling**, procedure locals
   included. Their loop state is carried by frontend extension ops
   (`FOREACH_INIT` / `MORE` / `TAKE` / `ADVANCE`, `DICT_PAIRS`) and
@@ -897,7 +885,7 @@ approximated, and nothing is silently mis-run.
   a compile-time binding (`Compiler::top_aliases`) and is coherent everywhere —
   at the global frame that covers the relative level `0` as well as `#0`, so
   `set x 5; upvar 0 x y` at a script's top level makes `y` and `x` one variable.
-- **Every command outside those above.** `socket`, `zlib`, … An unknown command name is `invalid command name
+- **Every command outside those above.** `zlib`, `timerate`, … An unknown command name is `invalid command name
   "…"`, raised when the command runs — `puts [catch {nosuchcmd} m]` is `1` —
   because the compiler lowers that refusal as code rather than deciding it (see
   `Compiler::defer`).
@@ -1507,15 +1495,6 @@ epoch and recompiles the body.
   failing one in a body (`if {1} {puts one; puts [expr {a}]}` prints `one`
   first). So the failure belongs at the command inside the body, and the body's
   own parse failure belongs at the body — not at either enclosing command.
-
-- **`puts` with no channel does not go through the channel table.** `close
-  stdout` makes `puts stdout hi` report `can not find channel named "stdout"`,
-  the same as tclsh, but bare `puts hi` still prints: it lowers to `ext::PUTS`,
-  which writes to the interpreter's output sink directly. That op exists to keep
-  the common `puts` off the channel path — the whole family is extension ops
-  that stop a JIT trace — and routing it through the table would cost a lookup
-  on every write to buy a case that only `close stdout` reaches. Named here
-  rather than hidden.
 
 - **`incr` on an array element refuses to promote past an `i64`.**
   `set a(k) 9223372036854775807; incr a(k)` is `integer value too large to
@@ -2172,10 +2151,8 @@ than an unexamined one. Measured against the 2000-program run above.
   second half of the same record, carried by the chunk itself and read by
   `VM::slot_names_at`, which is what the projection uses. See the refusal list
   above.
-- **Commands tclrs does not have.** `socket`,
-  `timerate`, `fcopy`, `fileevent`
-  and `zlib` are outside the command set entirely, so a generated use
-  of one is `invalid command name` and says nothing about parity. `{*}`
+- **Commands tclrs does not have.** `timerate` and `zlib` are outside the
+  command set entirely, so a generated use of one is `invalid command name` and says nothing about parity. `{*}`
   expansion, `namespace`, `rename`, `source`, `encoding`, `binary` and file I/O
   were on this list until each landed.
 - **What the generator reaches of the commands that exist.** `regexp`,

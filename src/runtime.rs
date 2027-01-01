@@ -431,6 +431,12 @@ impl fmt::Display for TclError {
 
 impl std::error::Error for TclError {}
 
+impl From<String> for TclError {
+    fn from(msg: String) -> Self {
+        TclError::plain(msg)
+    }
+}
+
 /// `TclMergeReturnOptions` (`generic/tclResult.c`): the options a `return`
 /// wrote, in order, merged into the exception it raises. Each `-options`
 /// value is expanded in place (`ExpandedOptions`), so a later setting of the
@@ -663,10 +669,19 @@ impl Output {
     }
 
     pub(crate) fn write(&self, s: &str) {
+        self.write_bytes(s.as_bytes());
+    }
+
+    /// What a captured script wrote in an encoding that is not UTF-8 is kept as
+    /// the text it makes as UTF-8, a host's string being all there is to hold it.
+    pub(crate) fn write_bytes(&self, bytes: &[u8]) {
         match self {
-            Output::Capture(buf) => buf.lock().expect("output lock").push_str(s),
+            Output::Capture(buf) => buf
+                .lock()
+                .expect("output lock")
+                .push_str(&String::from_utf8_lossy(bytes)),
             Output::Stdout(out) => {
-                let _ = out.lock().expect("output lock").write_all(s.as_bytes());
+                let _ = out.lock().expect("output lock").write_all(bytes);
             }
         }
     }
@@ -739,7 +754,7 @@ pub(crate) struct State {
     void: HashMap<String, Value>,
     cache: ChunkCache,
     /// Where the scripts of this interpreter write.
-    output: Output,
+    pub(crate) output: Output,
     /// How many scripts are running, counting the outermost.
     depth: usize,
     limit: usize,
@@ -2356,7 +2371,7 @@ impl Hooks {
                 });
                 return;
             }
-            if id == ext::PUTS {
+            if id == ext::PUTS && crate::cmd_channel::stdout_is_plain() {
                 let mut text = to_tcl_string(&vm.pop());
                 if arg == 1 {
                     text.push('\n');
@@ -2508,8 +2523,10 @@ impl Hooks {
                 // channel handler, and arm order is not what the block map
                 // promises.
                 id if (ext::CHANNEL_BASE..ext::CHANNEL_END).contains(&id) => {
-                    crate::cmd_channel::run(vm, id, arg, &out).map_err(TclError::plain)
+                    crate::cmd_channel::run(vm, id, arg, &out)
                 }
+                // `puts` with no channel, once `stdout` is not as it was opened.
+                ext::PUTS => crate::cmd_channel::puts(vm, arg, &out),
                 // Its own arm because `package require` may run a script — the
                 // `ifneeded` one, or `package unknown` — and a script needs
                 // the interpreter, which only this closure holds.

@@ -440,6 +440,9 @@ pub(crate) fn vwait_op(interp: &Shared, vm: &mut VM, argc: u8) -> Result<(), Tcl
     // are the write-back `eval` makes.
     crate::runtime::flush_globals(vm, interp);
     let held = own_value(interp, &name);
+    // The chunk takes the same allocation, or its next write-back would pass for a
+    // write to the variable.
+    crate::runtime::reseed_globals(vm, interp);
     loop {
         if !holds(interp, &name, &held) {
             break;
@@ -494,14 +497,32 @@ fn holds(interp: &Shared, name: &str, held: &Option<Value>) -> bool {
 /// One pass of `Tcl_DoOneEvent`: service at most one thing and answer whether
 /// anything was serviced. Blocks unless `TCL_DONT_WAIT` is in `mask`.
 fn service_one(interp: &Shared, vm: &mut VM, mask: i32) -> Result<bool, TclError> {
+    // Whether the channels have been asked since the last thing was serviced:
+    // what the last asking found is served before a timer that came due since.
+    let mut asked = false;
     loop {
+        if mask & flags::FILE != 0 {
+            if !crate::cmd_fileevent::queued() && !asked {
+                crate::cmd_fileevent::poll(Some(Duration::ZERO));
+                asked = true;
+            }
+            let sink = state(interp).output.clone();
+            if let Some(event) = crate::cmd_fileevent::next(&sink) {
+                if let Some(due) = event {
+                    if !run_script(interp, vm, &due.script, "") {
+                        due.on_error.run();
+                    }
+                }
+                return Ok(true);
+            }
+        }
         if mask & flags::TIMER != 0 {
             // The lock is taken and given back before the scripts run: running
             // one re-enters the interpreter, which takes the same lock.
             let due = state(interp).afters.take_due_timers(Instant::now());
             if !due.is_empty() {
                 for script in due {
-                    run_script(interp, vm, &script);
+                    run_script(interp, vm, &script, AFTER);
                 }
                 return Ok(true);
             }
@@ -516,7 +537,9 @@ fn service_one(interp: &Shared, vm: &mut VM, mask: i32) -> Result<bool, TclError
             loop {
                 let idle = state(interp).afters.take_idle(bound);
                 match idle {
-                    Some(Idle::Script(script)) => run_script(interp, vm, &script),
+                    Some(Idle::Script(script)) => {
+                        run_script(interp, vm, &script, AFTER);
+                    }
                     Some(Idle::Error(e)) => report_error(interp, vm, e),
                     None => break,
                 }
@@ -531,7 +554,15 @@ fn service_one(interp: &Shared, vm: &mut VM, mask: i32) -> Result<bool, TclError
         }
         // Blocking. A timer of this interpreter's coming due is one thing that
         // can still happen, and the wait is bounded by the earliest.
-        if let Some(wait) = next_deadline(interp, mask) {
+        let wait = next_deadline(interp, mask);
+        if mask & flags::FILE != 0 && crate::cmd_fileevent::pending() {
+            // A descriptor's readiness ends the wait too.
+            #[cfg(feature = "tk")]
+            let wait = Some(wait.unwrap_or(POLL_SLICE).min(POLL_SLICE));
+            crate::cmd_fileevent::poll(wait);
+            continue;
+        }
+        if let Some(wait) = wait {
             sleep(wait);
             continue;
         }
@@ -577,15 +608,20 @@ fn next_deadline(interp: &Shared, mask: i32) -> Option<Duration> {
     Some(wait)
 }
 
-/// Run one `after` script at the global level, reporting a failure the way
-/// `AfterProc` reports it: to stderr, with the run continuing
-/// (`generic/tclTimer.c:1155-1163`).
-fn run_script(interp: &Shared, vm: &mut VM, script: &str) {
+/// What an `after` script's failure adds to the error's record.
+const AFTER: &str = "\n    (\"after\" script)";
+
+/// Run one event's script at the global level, reporting a failure the way
+/// `AfterProc` and `TclChannelEventScriptInvoker` report it: in the background,
+/// with the run continuing (`generic/tclTimer.c:1155-1163`). `context` is added
+/// to the record of the error. Answers whether the script succeeded.
+fn run_script(interp: &Shared, vm: &mut VM, script: &str, context: &str) -> bool {
     crate::runtime::flush_globals(vm, interp);
     let outcome = crate::coro::unsuspendable(|| {
         crate::runtime::run_source_at(interp, script, crate::levels::Site::root())
     });
     crate::runtime::reseed_globals(vm, interp);
+    let succeeded = outcome.is_ok();
     if let Err(e) = outcome {
         // A code that is not an error is reported by what it was. A `break` or
         // `continue` is `invoked "break" outside of a loop`, and a `return` is
@@ -608,11 +644,12 @@ fn run_script(interp: &Shared, vm: &mut VM, script: &str) {
         let serial = state.afters.serial();
         state.afters.errors.push_back(BackgroundError {
             msg,
-            info: format!("{info}\n    (\"after\" script)"),
+            info: format!("{info}{context}"),
             code,
             serial,
         });
     }
+    succeeded
 }
 
 /// Hand one background error to the script's `bgerror`, or print it where there

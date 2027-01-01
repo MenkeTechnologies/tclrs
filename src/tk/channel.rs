@@ -794,7 +794,7 @@ unsafe extern "C" fn set_channel_option(
     };
     let name = CStr::from_ptr(option_name).to_string_lossy().into_owned();
     let value = CStr::from_ptr(new_value).to_string_lossy().into_owned();
-    match cmd_channel::set_channel_option(id, &name, &value) {
+    match cmd_channel::set_option(id, &name, &value) {
         Ok(()) => TCL_OK,
         Err(_) => TCL_ERROR,
     }
@@ -816,7 +816,7 @@ unsafe extern "C" fn get_channel_option(
     let answer = if option_name.is_null() {
         cmd_channel::all_options(id)
     } else {
-        cmd_channel::get_channel_option(id, &CStr::from_ptr(option_name).to_string_lossy())
+        cmd_channel::get_option(id, &CStr::from_ptr(option_name).to_string_lossy())
     };
     match answer {
         Ok(text) => {

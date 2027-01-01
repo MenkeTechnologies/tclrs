@@ -384,7 +384,30 @@ fn operation_code(first: &str, command: &str) -> Option<String> {
         return Some((*code).to_string());
     }
     if first.starts_with("expected boolean value but got \"") {
+        // `Tcl_GetBooleanFromObj` against the number a condition is read as.
+        let kind = if command.contains("configure") {
+            "BOOLEAN"
+        } else {
+            "NUMBER"
+        };
+        return Some(format!("TCL VALUE {kind}"));
+    }
+    if first.starts_with("expected non-negative integer but got \"") {
         return Some("TCL VALUE NUMBER".to_string());
+    }
+    if first.ends_with(": can't create a scalar variable that looks like an array element")
+        || first.ends_with(": name refers to an element in an array")
+    {
+        return Some("TCL UPVAR LOCAL_ELEMENT".to_string());
+    }
+    if first.ends_with(": can't create namespace variable that refers to procedure variable") {
+        return Some("TCL UPVAR INVERTED".to_string());
+    }
+    if first.starts_with("illegal access mode \"")
+        || first.starts_with("invalid access mode \"")
+        || (first.starts_with("access mode \"") && first.ends_with("\" repeated"))
+    {
+        return Some("TCL OPENMODE INVALID".to_string());
     }
     if first.starts_with("bad scan conversion character") {
         return Some("TCL FORMAT BADTYPE".to_string());
@@ -601,25 +624,55 @@ fn operand_description(msg: &str) -> Option<&'static str> {
 fn posix(msg: &str) -> Option<(&'static str, String)> {
     let (_, reason) = msg.rsplit_once(": ")?;
     ERRNO_NAMES.iter().find_map(|&(code, name)| {
-        let text = strerror(code)?;
+        let text = errno_text(code);
         (text == reason).then_some((name, text))
     })
 }
 
-/// `strerror(code)`, lowercased as every tclrs message quotes it.
-fn strerror(code: i32) -> Option<String> {
+/// `Tcl_ErrnoMsg` (`generic/tclPosixStr.c`): the system's `strerror` text,
+/// lowercased, except where the two differ on one of the platforms.
+pub(crate) fn errno_text(code: i32) -> String {
+    if let Some((_, text)) = ERRNO_TEXTS.iter().find(|(c, _)| *c == code) {
+        return (*text).to_string();
+    }
     // SAFETY: `strerror` returns a pointer to a static string for every errno
     // value; it is copied before returning.
     let text = unsafe { libc::strerror(code) };
     if text.is_null() {
-        return None;
+        return "unknown error".to_string();
     }
-    Some(
-        unsafe { std::ffi::CStr::from_ptr(text) }
-            .to_string_lossy()
-            .to_lowercase(),
-    )
+    unsafe { std::ffi::CStr::from_ptr(text) }
+        .to_string_lossy()
+        .to_lowercase()
 }
+
+/// See [`errno_text`].
+const ERRNO_TEXTS: &[(i32, &str)] = &[
+    (libc::EADDRNOTAVAIL, "cannot assign requested address"),
+    (
+        libc::EAFNOSUPPORT,
+        "address family not supported by protocol",
+    ),
+    (libc::EBUSY, "device or resource busy"),
+    (libc::EDQUOT, "disk quota exceeded"),
+    (
+        libc::EILSEQ,
+        "invalid or incomplete multibyte or wide character",
+    ),
+    (libc::EISCONN, "transport endpoint is already connected"),
+    (libc::ENODEV, "no such device"),
+    (libc::ENOTCONN, "transport endpoint is not connected"),
+    (libc::ENXIO, "no such device or address"),
+    (libc::EOVERFLOW, "value too large for defined data type"),
+    (libc::ERANGE, "numerical result out of range"),
+    (
+        libc::ESHUTDOWN,
+        "cannot send after transport endpoint shutdown",
+    ),
+    (libc::ESTALE, "stale file handle"),
+    (libc::ETIMEDOUT, "connection timed out"),
+    (libc::EXDEV, "invalid cross-device link"),
+];
 
 /// `Tcl_ErrnoId` (`generic/tclPosixStr.c`) for the errno values both macOS
 /// and Linux define. `EWOULDBLOCK` and `EOPNOTSUPP` are left out: each shares
@@ -646,6 +699,7 @@ const ERRNO_NAMES: &[(i32, &str)] = &[
     (libc::ENODEV, "ENODEV"),
     (libc::ENOTDIR, "ENOTDIR"),
     (libc::EISDIR, "EISDIR"),
+    (libc::EILSEQ, "EILSEQ"),
     (libc::EINVAL, "EINVAL"),
     (libc::ENFILE, "ENFILE"),
     (libc::EMFILE, "EMFILE"),

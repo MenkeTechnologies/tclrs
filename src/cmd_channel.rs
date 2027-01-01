@@ -67,9 +67,10 @@ use std::sync::Arc;
 
 use fusevm::{Op, Value, VM};
 
+use crate::cmd_encoding::Profile;
 use crate::compiler::{ext, CompileError, Compiler};
 use crate::parser::Word;
-use crate::runtime::{place_at, to_tcl_string, Output};
+use crate::runtime::{place_at, to_tcl_string, Output, TclError};
 
 // ── the driver interface ─────────────────────────────────────────────────
 
@@ -142,6 +143,61 @@ pub trait Device {
         None
     }
 
+    /// Every descriptor whose readiness is the channel's: more than one for a
+    /// server listening on several addresses.
+    fn handles(&self, direction: i32) -> Vec<i32> {
+        self.handle(direction)
+            .map(|fd| fd as i32)
+            .into_iter()
+            .collect()
+    }
+
+    /// `blockModeProc`. A driver without one leaves the mode to the generic
+    /// layer.
+    fn set_blocking(&mut self, _on: bool) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Whether what is written goes to the script's output, for the sink to
+    /// write in its place.
+    fn is_process_stdout(&self) -> bool {
+        false
+    }
+
+    /// `truncateProc`.
+    fn truncate(&mut self, _length: i64) -> Result<(), String> {
+        Err(crate::errorcode::errno_text(libc::EINVAL))
+    }
+
+    /// `close2Proc` for one side of the channel, an error for a driver that has
+    /// no half-close.
+    fn close_side(&mut self, _direction: i32) -> Result<(), String> {
+        // `FileClose2Proc` answers `EINVAL`, which nothing puts into words.
+        Err(String::new())
+    }
+
+    /// What is left to say once the device is closed: how a command pipeline's
+    /// processes ended. `waits` is whether the channel was blocking, which is
+    /// whether anything waits for them.
+    fn outcome(&mut self, _waits: bool) -> Result<(), TclError> {
+        Ok(())
+    }
+
+    /// The processes behind a command pipeline.
+    fn pids(&self) -> Vec<u32> {
+        Vec::new()
+    }
+
+    /// A connection waiting on a server socket, and the command to hear of it.
+    fn accept(&mut self) -> Option<(std::os::fd::OwnedFd, String)> {
+        None
+    }
+
+    /// The names of the driver's own options.
+    fn options(&self) -> DeviceOptions {
+        DeviceOptions::default()
+    }
+
     /// `watchProc`, told which events the generic layer is interested in.
     /// Called by [`create_channel_handler`] and [`delete_channel_handler`],
     /// which is the only path in `tclIO.c` that reaches it too
@@ -177,6 +233,17 @@ pub trait Device {
     fn instance_data(&self) -> Option<usize> {
         None
     }
+}
+
+/// The option names a driver adds to the generic ones.
+#[derive(Default)]
+pub struct DeviceOptions {
+    /// Those `fconfigure channel` lists with their values.
+    pub listed: &'static [&'static str],
+    /// Those a script may ask for.
+    pub readable: &'static [&'static str],
+    /// Those a script may set.
+    pub writable: &'static [&'static str],
 }
 
 // ── end-of-line translation and buffering ────────────────────────────────
@@ -281,21 +348,43 @@ struct Channel {
     buffering: Buffering,
     buffer_size: i64,
     blocking: bool,
+    profile: Profile,
+    /// `inEofChar` (`generic/tclIO.h`): the character that ends the input.
+    eof_char: Option<char>,
 
-    /// Bytes read from the device and not yet decoded. Non-empty only when a
-    /// multi-byte character straddled the end of a read.
+    /// Bytes read from the device whose characters no script has taken.
     raw: Vec<u8>,
-    /// Characters decoded and translated, not yet handed to a script.
-    pending: String,
-    /// `CHANNEL_EOF` (`generic/tclIO.h`): the device answered a read with zero
-    /// bytes. Cleared by a seek, as `Tcl_Seek` does
-    /// (`generic/tclIO.c:7245-7250`).
+    /// The characters the first `decoded` bytes of `raw` spell, untranslated.
+    text: String,
+    decoded: usize,
+    /// How much of `text` has been taken, in bytes.
+    at: usize,
+    /// The bytes after `decoded` are no character, under a strict profile.
+    illegal: bool,
+    /// The bytes after `decoded` are the start of a character, and the device
+    /// has to be read for the rest.
+    undecodable: bool,
+    /// `CHANNEL_EOF` (`generic/tclIO.h`): the device answered the last input
+    /// command with zero bytes.
     device_eof: bool,
+    /// `CHANNEL_STICKY_EOF`: the next character is `eof_char`.
+    at_eof_char: bool,
+    /// The last read of the device brought less than it was asked for. A
+    /// channel that does not wait takes that to be all there is.
+    short: bool,
+    /// `CHANNEL_BLOCKED`: the last input command found less than it asked for
+    /// on a channel that does not wait.
+    blocked: bool,
     /// `INPUT_SAW_CR` (`generic/tclIO.h`): the last translated character was a
     /// carriage return, so an `\n` opening the next buffer belongs to it.
     saw_cr: bool,
     /// Bytes written and not yet handed to the device.
     out: Vec<u8>,
+    /// `BG_FLUSH_SCHEDULED`: `out` holds what the device had no room for.
+    flushing: bool,
+    /// A background `fcopy` has the channel, and its device does not block
+    /// whatever `-blocking` says.
+    copying: bool,
 
     /// Handlers registered by [`create_channel_handler`], as a mask and the two
     /// pointers `Tcl_CreateChannelHandler` was given
@@ -317,6 +406,11 @@ impl Channel {
 
     fn writable(&self) -> bool {
         self.mode & TCL_WRITABLE != 0
+    }
+
+    /// Whether an operation that cannot finish now waits until it can.
+    fn waits(&self) -> bool {
+        self.blocking && !self.copying
     }
 
     /// `chan isbinary`: the one-byte encoding with no line-ending translation
@@ -374,6 +468,15 @@ fn std_index(kind: i32) -> Option<usize> {
 /// every channel `open` returns for a path.
 struct FileDevice {
     file: File,
+    /// Whether the file has a position. A pipe, and a terminal, has not.
+    seekable: bool,
+}
+
+impl FileDevice {
+    fn new(mut file: File) -> FileDevice {
+        let seekable = file.stream_position().is_ok();
+        FileDevice { file, seekable }
+    }
 }
 
 impl Device for FileDevice {
@@ -402,7 +505,31 @@ impl Device for FileDevice {
     }
 
     fn seekable(&self) -> bool {
-        true
+        self.seekable
+    }
+
+    fn set_blocking(&mut self, on: bool) -> Result<(), String> {
+        use std::os::fd::AsRawFd;
+        set_descriptor_blocking(self.file.as_raw_fd(), on)
+    }
+
+    fn truncate(&mut self, length: i64) -> Result<(), String> {
+        let cut = self.file.set_len(length as u64);
+        cut.map_err(|e| errno_message(&e))
+    }
+
+    fn options(&self) -> DeviceOptions {
+        DeviceOptions {
+            readable: &["-stat"],
+            ..DeviceOptions::default()
+        }
+    }
+
+    fn get_option(&mut self, name: &str) -> Option<Result<String, String>> {
+        (name == "-stat").then(|| {
+            let fields = self.file.metadata().map(|m| crate::cmd_file::stat_list(&m));
+            fields.map_err(|e| errno_message(&e))
+        })
     }
 
     fn close(&mut self) -> Result<(), String> {
@@ -471,6 +598,42 @@ impl Device for StdDevice {
         }
     }
 
+    fn set_blocking(&mut self, on: bool) -> Result<(), String> {
+        match self.handle(0) {
+            Some(fd) => set_descriptor_blocking(fd as i32, on),
+            None => Ok(()),
+        }
+    }
+
+    fn options(&self) -> DeviceOptions {
+        DeviceOptions {
+            readable: &["-stat"],
+            ..DeviceOptions::default()
+        }
+    }
+
+    fn get_option(&mut self, name: &str) -> Option<Result<String, String>> {
+        use std::os::fd::AsFd;
+        if name != "-stat" {
+            return None;
+        }
+        let own = match self.kind {
+            StdKind::In => std::io::stdin().as_fd().try_clone_to_owned(),
+            StdKind::Out => std::io::stdout().as_fd().try_clone_to_owned(),
+            StdKind::Err => std::io::stderr().as_fd().try_clone_to_owned(),
+        };
+        let fields = own.and_then(|fd| File::from(fd).metadata());
+        Some(
+            fields
+                .map(|m| crate::cmd_file::stat_list(&m))
+                .map_err(|e| errno_message(&e)),
+        )
+    }
+
+    fn is_process_stdout(&self) -> bool {
+        matches!(self.kind, StdKind::Out)
+    }
+
     fn close(&mut self) -> Result<(), String> {
         Ok(())
     }
@@ -487,20 +650,25 @@ impl Device for StdDevice {
     }
 }
 
-/// An `io::Error` in the wording Tcl reports it, which is `Tcl_PosixError`'s —
-/// the lowercased `strerror` text.
+/// An `io::Error` in the wording Tcl reports it, which is `Tcl_PosixError`'s.
 fn errno_message(e: &std::io::Error) -> String {
-    let text = match e.raw_os_error() {
-        Some(code) => unsafe {
-            let p = libc::strerror(code);
-            std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
-        },
-        None => e.to_string(),
+    crate::cmd_file::posix(e)
+}
+
+/// Set or clear `O_NONBLOCK` on a descriptor.
+pub(crate) fn set_descriptor_blocking(fd: i32, on: bool) -> Result<(), String> {
+    // SAFETY: `fcntl` with these commands takes and answers plain integers.
+    let failed = unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        let wanted = match on {
+            true => flags & !libc::O_NONBLOCK,
+            false => flags | libc::O_NONBLOCK,
+        };
+        flags < 0 || (wanted != flags && libc::fcntl(fd, libc::F_SETFL, wanted) < 0)
     };
-    let mut chars = text.chars();
-    match chars.next() {
-        Some(first) => first.to_lowercase().collect::<String>() + chars.as_str(),
-        None => text,
+    match failed {
+        true => Err(errno_message(&std::io::Error::last_os_error())),
+        false => Ok(()),
     }
 }
 
@@ -530,11 +698,22 @@ pub fn create(name: &str, device: Box<dyn Device>, mode: i32) -> usize {
                 buffering: Buffering::Full,
                 buffer_size: DEFAULT_BUFFER_SIZE,
                 blocking: true,
+                profile: Profile::Strict,
+                eof_char: None,
                 raw: Vec::new(),
-                pending: String::new(),
+                text: String::new(),
+                decoded: 0,
+                at: 0,
+                illegal: false,
+                undecodable: false,
                 device_eof: false,
+                at_eof_char: false,
+                short: false,
+                blocked: false,
                 saw_cr: false,
                 out: Vec::new(),
+                flushing: false,
+                copying: false,
                 handlers: Vec::new(),
             },
         );
@@ -563,7 +742,7 @@ pub fn unregister(id: usize) -> Result<(), String> {
         None => false,
     });
     if should_close {
-        close_id(id)?;
+        close_id(id).map_err(|e| e.msg)?;
     }
     Ok(())
 }
@@ -745,7 +924,16 @@ pub(crate) fn resolve(name: &str) -> Result<usize, String> {
 
 /// Flush what is buffered, close the device and forget the channel — the tail
 /// of `Tcl_Close` (`generic/tclIO.c`'s `CloseChannel`).
-fn close_id(id: usize) -> Result<(), String> {
+///
+/// A channel that does not block has its output written before it goes, where
+/// tclsh goes on writing it in the background.
+fn close_id(id: usize) -> Result<(), TclError> {
+    if std_channel_is(id, TCL_STDOUT) {
+        STDOUT_PLAIN.set(false);
+    }
+    crate::cmd_fileevent::forget(id);
+    let waits = with_table(|t| t.channels.get(&id).is_none_or(Channel::waits));
+    drain(id);
     let flushed = flush_id(id, None);
     // Taken out of the table *before* the driver is called, for the reason
     // [`with_device_detached`] gives: a `close2Proc` may reach back in.
@@ -760,189 +948,389 @@ fn close_id(id: usize) -> Result<(), String> {
             c.device
         })
     });
-    let outcome = match device {
-        Some(mut d) => d.close(),
-        None => Ok(()),
+    let Some(mut device) = device else {
+        return flushed.map_err(TclError::plain);
     };
-    flushed.and(outcome)
+    let closed = device.close();
+    let outcome = device.outcome(waits);
+    flushed.and(closed).map_err(TclError::plain)?;
+    outcome
+}
+
+/// Whether `id` is the standard channel `kind` names.
+fn std_channel_is(id: usize, kind: i32) -> bool {
+    std_index(kind).is_some_and(|i| with_table(|t| t.std[i] == Some(id)))
 }
 
 // ── reading ──────────────────────────────────────────────────────────────
+//
+// Bytes stay in `raw` until a script has taken the characters they spell, and
+// are decoded and translated on the way out. That is what lets a script read a
+// header line, change `-encoding` or `-translation`, and have the rest of the
+// buffer read the new way, and what makes `tell` the position of the next
+// character rather than of the next buffer.
 
-/// One pass of the read pipeline: bytes from the device, decoded through the
-/// channel's encoding and translated through its input rule.
-///
-/// Returns false once the device has answered with zero bytes, which is the
-/// only end-of-file signal a driver has (`generic/tclIO.c`'s `ChanRead`).
-fn fill(c: &mut Channel) -> Result<bool, String> {
-    if c.device_eof {
-        return Ok(false);
-    }
-    let mut buf = vec![0u8; c.buffer_size.clamp(1, 1 << 20) as usize];
-    let n = c.device.read(&mut buf)?;
-    if n == 0 {
-        c.device_eof = true;
-        // A trailing carriage return under `auto` is a line ending of its own
-        // once nothing can follow it.
-        c.saw_cr = false;
-        // Undecodable bytes at the very end are not a straddling character
-        // after all; they are what they are.
-        if !c.raw.is_empty() {
-            let tail = std::mem::take(&mut c.raw);
-            let text = String::from_utf8_lossy(&tail).into_owned();
-            translate_in(c, &text);
-        }
-        return Ok(false);
-    }
-    c.raw.extend_from_slice(&buf[..n]);
-    decode(c)?;
-    Ok(true)
+/// What one more read of the device brought.
+#[derive(PartialEq, Eq)]
+enum Filled {
+    /// Characters, or bytes that do not complete one yet.
+    Data,
+    Eof,
+    /// The device has nothing now (`EAGAIN`).
+    Blocked,
+    /// The next bytes are not a character of the channel's encoding, and its
+    /// profile is `strict`.
+    Illegal,
 }
 
-/// Move every complete character out of `raw` and through the translation.
-fn decode(c: &mut Channel) -> Result<(), String> {
-    let text = match c.encoding {
-        // Anything with a table behind it, decoded by the module that owns the
-        // tables. What is left in `raw` is the start of a character whose rest
-        // has not arrived.
-        Encoding::Named(name) => {
-            let (text, used) = crate::cmd_encoding::stream_decode(name, &c.raw)
-                .map_err(|e| format!("error reading \"{}\": {e}", c.name))?;
-            c.raw.drain(..used);
-            text
-        }
-        Encoding::Iso8859_1 => {
-            let s: String = c.raw.iter().map(|b| *b as char).collect();
-            c.raw.clear();
-            s
-        }
-        Encoding::Utf8 => {
-            let taken = std::mem::take(&mut c.raw);
-            match String::from_utf8(taken) {
-                Ok(s) => s,
-                Err(e) => {
-                    let valid = e.utf8_error().valid_up_to();
-                    let bytes = e.into_bytes();
-                    // A sequence cut by the end of the buffer waits for the
-                    // rest; anything else is decoded as replacement, which is
-                    // what Tcl's `tcl8` profile does with a bad byte.
-                    let (good, rest) = bytes.split_at(valid);
-                    let s = String::from_utf8_lossy(good).into_owned();
-                    c.raw = rest.to_vec();
-                    s
-                }
+/// The `strerror` text a device reports when it would have had to wait.
+fn would_block() -> String {
+    crate::errorcode::errno_text(libc::EAGAIN)
+}
+
+/// Forget the decoding of `raw`, dropping the bytes of the characters already
+/// taken: what follows is decoded afresh, under whatever the options are now.
+fn resync(c: &mut Channel) {
+    let taken = match c.encoding {
+        _ if c.at == c.text.len() => c.decoded,
+        Encoding::Iso8859_1 => c.text[..c.at].chars().count(),
+        Encoding::Utf8 if c.profile == Profile::Strict => c.at,
+        _ => {
+            let chars = c.text[..c.at].chars().count();
+            let mut bytes = 0;
+            for _ in 0..chars {
+                bytes += one_character(c, &c.raw[bytes..c.decoded]);
             }
+            bytes
         }
     };
-    translate_in(c, &text);
+    c.raw.drain(..taken);
+    c.text.clear();
+    c.at = 0;
+    c.decoded = 0;
+    c.illegal = false;
+    c.undecodable = false;
+}
+
+/// How many bytes the character at the head of `src` takes.
+fn one_character(c: &Channel, src: &[u8]) -> usize {
+    (1..=src.len())
+        .find(|&n| {
+            crate::cmd_encoding::stream_decode(c.encoding.name(), c.profile, &src[..n], false)
+                .is_ok_and(|d| !d.text.is_empty())
+        })
+        .unwrap_or(src.len())
+}
+
+/// Decode what `raw` holds past the characters already decoded. `end` is
+/// whether no more bytes are coming, which makes an incomplete character at the
+/// end an illegal one.
+fn decode(c: &mut Channel, end: bool) -> Result<(), String> {
+    let src = &c.raw[c.decoded..];
+    match c.encoding {
+        Encoding::Iso8859_1 => {
+            c.text.extend(src.iter().map(|b| *b as char));
+            c.decoded = c.raw.len();
+        }
+        Encoding::Utf8 if c.profile == Profile::Strict => {
+            let (valid, illegal) = match std::str::from_utf8(src) {
+                Ok(_) => (src.len(), false),
+                Err(e) => (e.valid_up_to(), e.error_len().is_some() || end),
+            };
+            c.text.push_str(&String::from_utf8_lossy(&src[..valid]));
+            c.decoded += valid;
+            c.illegal = illegal;
+        }
+        _ => {
+            let decoded =
+                crate::cmd_encoding::stream_decode(c.encoding.name(), c.profile, src, end)?;
+            c.text.push_str(&decoded.text);
+            c.decoded += decoded.bytes;
+            c.illegal = decoded.illegal;
+        }
+    }
     Ok(())
 }
 
-/// Apply the channel's input translation to freshly decoded text.
+/// Read one buffer from the device and decode it.
+fn fill(c: &mut Channel) -> Result<Filled, String> {
+    if c.illegal {
+        return Ok(Filled::Illegal);
+    }
+    // Bytes an option change or a seek left undecoded come before the device's.
+    if c.decoded < c.raw.len() && c.text.is_empty() && !c.undecodable {
+        decode(c, false)?;
+        c.undecodable = c.text.is_empty();
+        if !c.text.is_empty() {
+            return Ok(Filled::Data);
+        }
+        return fill(c);
+    }
+    if c.device_eof {
+        return Ok(Filled::Eof);
+    }
+    if c.short && !c.waits() {
+        c.blocked = true;
+        return Ok(Filled::Blocked);
+    }
+    // `WillRead`: what was written to a file comes before what is read from it.
+    if !c.out.is_empty() && c.device.seekable() {
+        let out = std::mem::take(&mut c.out);
+        let mut at = 0;
+        while at < out.len() {
+            at += c.device.write(&out[at..])?;
+        }
+    }
+    let mut buf = vec![0u8; c.buffer_size.clamp(1, 1 << 20) as usize];
+    let n = match c.device.read(&mut buf) {
+        Ok(n) => n,
+        Err(e) if e == would_block() => {
+            if !c.waits() {
+                c.blocked = true;
+                return Ok(Filled::Blocked);
+            }
+            // The descriptor was made non-blocking by someone it is shared with.
+            wait_for(c.device.handle(TCL_READABLE), TCL_READABLE);
+            return fill(c);
+        }
+        Err(e) => return Err(format!("error reading \"{}\": {e}", c.name)),
+    };
+    c.undecodable = false;
+    c.short = n < buf.len();
+    if n == 0 {
+        c.device_eof = true;
+        let before = c.text.len();
+        decode(c, true)?;
+        return Ok(match () {
+            _ if c.text.len() > before => Filled::Data,
+            _ if c.illegal => Filled::Illegal,
+            _ => Filled::Eof,
+        });
+    }
+    c.raw.extend_from_slice(&buf[..n]);
+    decode(c, false)?;
+    Ok(Filled::Data)
+}
+
+/// Sleep until the descriptor `fd` is ready for `direction`.
+fn wait_for(fd: Option<isize>, direction: i32) {
+    let Some(fd) = fd else { return };
+    let events = match direction {
+        TCL_READABLE => libc::POLLIN,
+        _ => libc::POLLOUT,
+    };
+    let mut one = libc::pollfd {
+        fd: fd as i32,
+        events,
+        revents: 0,
+    };
+    // SAFETY: one initialised `pollfd`, and the count says so.
+    unsafe { libc::poll(&mut one, 1, -1) };
+}
+
+/// Move characters from the decoded text to `out` through the input
+/// translation: `want` of them at most, or up to a line's end. Answers whether
+/// that was reached; the line ending itself is taken and not copied.
 ///
 /// `auto` accepts `\n`, `\r` and `\r\n` and answers `\n` for each
-/// (`generic/tclIO.c:1675-1677`); the `saw_cr` flag is `INPUT_SAW_CR`, and it
-/// exists because a `\r\n` may straddle two reads.
-fn translate_in(c: &mut Channel, text: &str) {
-    match c.input_translation {
-        Translation::Lf => c.pending.push_str(text),
-        Translation::Cr => {
-            for ch in text.chars() {
-                c.pending.push(if ch == '\r' { '\n' } else { ch });
+/// (`generic/tclIO.c:1675-1677`); `saw_cr` is `INPUT_SAW_CR`, for a `\r\n` that
+/// straddles two reads. The end-of-file character stops the copy where it
+/// stands and is not taken.
+fn take(c: &mut Channel, out: &mut String, want: &mut usize, line: bool) -> bool {
+    while *want > 0 {
+        let rest = &c.text[c.at..];
+        // A run with nothing to translate in it goes over whole.
+        let plain = rest
+            .find(|ch| ch == '\r' || (line && ch == '\n') || Some(ch) == c.eof_char)
+            .unwrap_or(rest.len());
+        if plain > 0 && !(c.saw_cr && rest.starts_with('\n')) {
+            let run = if *want == usize::MAX {
+                &rest[..plain]
+            } else {
+                let end = rest[..plain].char_indices().nth(*want);
+                let run = &rest[..end.map_or(plain, |(i, _)| i)];
+                *want -= run.chars().count();
+                run
+            };
+            out.push_str(run);
+            c.at += run.len();
+            c.saw_cr = false;
+            continue;
+        }
+        let Some(ch) = rest.chars().next() else {
+            return false;
+        };
+        if Some(ch) == c.eof_char {
+            c.at_eof_char = true;
+            return false;
+        }
+        let next = rest[ch.len_utf8()..].chars().next();
+        let (bytes, translated) = match (c.input_translation, ch) {
+            (Translation::Auto, '\n') if c.saw_cr => {
+                c.saw_cr = false;
+                c.at += 1;
+                continue;
+            }
+            (Translation::Auto, '\r') => {
+                c.saw_cr = next.is_none();
+                (1 + usize::from(next == Some('\n')), '\n')
+            }
+            (Translation::Cr, '\r') => (1, '\n'),
+            (Translation::Crlf, '\r') => match next {
+                Some('\n') => (2, '\n'),
+                // Whether a line ends here is in bytes still to come.
+                None if !c.device_eof => return false,
+                _ => (1, '\r'),
+            },
+            _ => (ch.len_utf8(), ch),
+        };
+        c.at += bytes;
+        if line && translated == '\n' {
+            return true;
+        }
+        out.push(translated);
+        if *want != usize::MAX {
+            *want -= 1;
+        }
+    }
+    true
+}
+
+/// Start an input command: the end-of-file and blocked conditions are those of
+/// the last one (`generic/tclIO.c`'s `ResetFlag(statePtr, CHANNEL_BLOCKED |
+/// CHANNEL_EOF)`), so a file that has grown is read on.
+fn begin_input(c: &mut Channel) {
+    c.blocked = false;
+    c.short = false;
+    c.device_eof = false;
+    if c.at == c.text.len() {
+        resync(c);
+    }
+}
+
+/// The refusal of input bytes that are no character.
+fn illegal_input(c: &Channel) -> String {
+    format!(
+        "error reading \"{}\": {}",
+        c.name,
+        crate::cmd_encoding::ILLEGAL_SEQUENCE
+    )
+}
+
+/// `gets` (`generic/tclIO.c:4601`'s `Tcl_GetsObj`): the next line without its
+/// terminator, or `None` at end of file and where a non-blocking channel has no
+/// whole line yet. What a line that could not be completed had read is put back.
+fn gets_id(id: usize) -> Result<Option<String>, String> {
+    with_channel(id, |c| {
+        begin_input(c);
+        let start = (c.at, c.saw_cr);
+        let (mut line, mut all) = (String::new(), usize::MAX);
+        loop {
+            if !c.at_eof_char && take(c, &mut line, &mut all, true) {
+                return Ok(Some(line));
+            }
+            let filled = if c.at_eof_char { Filled::Eof } else { fill(c)? };
+            match filled {
+                Filled::Data => {}
+                // A carriage return `crlf` was holding back is a character now.
+                Filled::Eof if c.at < c.text.len() && !c.at_eof_char => {}
+                Filled::Eof if line.is_empty() => return Ok(None),
+                Filled::Eof => return Ok(Some(line)),
+                stopped => {
+                    (c.at, c.saw_cr) = start;
+                    c.device_eof = false;
+                    return match stopped {
+                        Filled::Blocked => Ok(None),
+                        _ => Err(illegal_input(c)),
+                    };
+                }
             }
         }
-        Translation::Crlf => {
-            for ch in text.chars() {
-                if c.saw_cr {
-                    c.saw_cr = false;
-                    if ch == '\n' {
-                        c.pending.push('\n');
-                        continue;
-                    }
-                    c.pending.push('\r');
-                }
-                if ch == '\r' {
-                    c.saw_cr = true;
-                } else {
-                    c.pending.push(ch);
-                }
-            }
-        }
-        Translation::Auto => {
-            for ch in text.chars() {
-                if c.saw_cr {
-                    c.saw_cr = false;
-                    // The `\n` of a `\r\n` was already answered by the `\r`.
-                    if ch == '\n' {
-                        continue;
-                    }
-                }
-                if ch == '\r' {
-                    c.saw_cr = true;
-                    c.pending.push('\n');
-                } else {
-                    c.pending.push(ch);
-                }
-            }
+    })
+}
+
+/// What a read that met an illegal character had read before it.
+struct BadRead {
+    message: String,
+    data: Option<String>,
+}
+
+impl From<String> for BadRead {
+    fn from(message: String) -> Self {
+        BadRead {
+            message,
+            data: None,
         }
     }
 }
 
-/// `gets` (`generic/tclIO.c:4601`'s `Tcl_GetsObj`): the next line without its
-/// terminator, or `None` at end of file.
-///
-/// Every translation has already turned its line ending into `\n` by the time
-/// the text reaches [`Channel::pending`], so the scan here is for that one
-/// character — which is what `Tcl_GetsObj` does too once `TranslateInputEOL`
-/// has run.
-fn gets_id(id: usize) -> Result<Option<String>, String> {
-    with_channel(id, |c| loop {
-        if let Some(at) = c.pending.find('\n') {
-            let line = c.pending[..at].to_string();
-            c.pending.drain(..=at);
-            return Ok(Some(line));
-        }
-        if !fill(c)? {
-            if c.pending.is_empty() {
+/// `read` (`generic/tclIO.c:5877`'s `Tcl_ReadChars`): `count` characters, or
+/// everything up to end of file when `count` is `None`; less where the channel
+/// does not block and has less.
+fn read_id(id: usize, count: Option<i64>) -> Result<String, BadRead> {
+    match read_until(id, count)? {
+        (text, None) => Ok(text),
+        (text, Some((message, waits))) => Err(BadRead {
+            message,
+            data: waits.then_some(text),
+        }),
+    }
+}
+
+/// The characters [`read_id`] reads, and with them the refusal of an illegal one
+/// it met and whether the channel blocks.
+type ReadUntil = (String, Option<(String, bool)>);
+
+fn read_until(id: usize, count: Option<i64>) -> Result<ReadUntil, String> {
+    let mut want = count.map_or(usize::MAX, |n| n.max(0) as usize);
+    if want == 0 {
+        return Ok((String::new(), None));
+    }
+    let mut out = String::new();
+    let stopped = with_channel(id, |c| {
+        begin_input(c);
+        loop {
+            if c.at_eof_char || take(c, &mut out, &mut want, false) {
                 return Ok(None);
             }
-            return Ok(Some(std::mem::take(&mut c.pending)));
-        }
-    })
-}
-
-/// `read` (`generic/tclIO.c:5877`'s `Tcl_ReadChars`): `count` characters, or
-/// everything up to end of file when `count` is `None`.
-fn read_id(id: usize, count: Option<i64>) -> Result<String, String> {
-    with_channel(id, |c| match count {
-        None => {
-            while fill(c)? {}
-            Ok(std::mem::take(&mut c.pending))
-        }
-        Some(n) if n <= 0 => Ok(String::new()),
-        Some(n) => {
-            let n = n as usize;
-            while c.pending.chars().count() < n {
-                if !fill(c)? {
-                    break;
-                }
+            if c.at == c.text.len() {
+                resync(c);
             }
-            let end = c
-                .pending
-                .char_indices()
-                .nth(n)
-                .map_or(c.pending.len(), |(i, _)| i);
-            let taken = c.pending[..end].to_string();
-            c.pending.drain(..end);
-            Ok(taken)
+            let filled = if c.at_eof_char { Filled::Eof } else { fill(c)? };
+            match filled {
+                Filled::Data => {}
+                Filled::Eof if c.at < c.text.len() && !c.at_eof_char => {}
+                Filled::Illegal => {
+                    c.device_eof = false;
+                    return Ok(Some((illegal_input(c), c.waits())));
+                }
+                _ => return Ok(None),
+            }
         }
-    })
+    })?;
+    Ok((out, stopped))
 }
 
-/// `Tcl_Eof` (`generic/tclIO.c:7604`): whether the channel has reached end of
-/// file, which needs both a device that said so and nothing left buffered.
+/// `Tcl_Eof` (`generic/tclIO.c:7604`): whether the last input command ran into
+/// the end of the file, or the end-of-file character.
 fn eof_id(id: usize) -> Result<bool, String> {
-    with_channel(id, |c| Ok(c.device_eof && c.pending.is_empty()))
+    with_channel(id, |c| Ok(c.device_eof || c.at_eof_char))
+}
+
+/// The bytes read from the device that no script has taken.
+fn buffered_input(c: &mut Channel) -> usize {
+    resync(c);
+    c.raw.len()
+}
+
+/// Where the next character is read from or written to, or -1 for a device
+/// that has no position (`Tcl_Tell`, `generic/tclIO.c:7330`).
+fn position(c: &mut Channel) -> Result<i64, String> {
+    if !c.device.seekable() {
+        return Ok(-1);
+    }
+    let ahead = buffered_input(c) as i64;
+    Ok(c.device.seek(0, Whence::Current)? - ahead + c.out.len() as i64)
 }
 
 // ── writing ──────────────────────────────────────────────────────────────
@@ -960,61 +1348,89 @@ fn translate_out(t: Translation, text: &str) -> String {
     }
 }
 
-/// Encode translated text for the device.
-fn encode(e: Encoding, text: &str) -> Result<Vec<u8>, String> {
-    Ok(match e {
-        Encoding::Utf8 => text.as_bytes().to_vec(),
-        // Encoded by the module that owns the tables, under a channel's own
-        // profile — `strict`, which is what tclsh reports for a fresh channel
-        // and what this layer reports for the option it refuses to set. So a
-        // character the encoding cannot hold is an error rather than a
-        // substitution, as it is in tclsh.
-        Encoding::Named(name) => crate::cmd_encoding::stream_encode(name, text)?,
-        // One byte per character, with anything outside Latin-1 replaced —
-        // Tcl's `tcl8` profile answers `?` for an unrepresentable character.
-        Encoding::Iso8859_1 => text
-            .chars()
-            .map(|ch| if (ch as u32) < 0x100 { ch as u8 } else { b'?' })
-            .collect(),
+/// Encode translated text for the device. A character the encoding does not
+/// have is `?`, except under the `strict` profile, where it ends the bytes and
+/// the answer is that there was one.
+fn encode(c: &Channel, text: &str) -> Result<(Vec<u8>, bool), String> {
+    match c.encoding {
+        Encoding::Utf8 => Ok((text.as_bytes().to_vec(), false)),
+        Encoding::Named(name) => crate::cmd_encoding::stream_encode(name, c.profile, text),
+        Encoding::Iso8859_1 => {
+            let mut bytes = Vec::with_capacity(text.len());
+            for ch in text.chars() {
+                match u8::try_from(ch as u32) {
+                    Ok(byte) => bytes.push(byte),
+                    Err(_) if c.profile == Profile::Strict => return Ok((bytes, true)),
+                    Err(_) => bytes.push(b'?'),
+                }
+            }
+            Ok((bytes, false))
+        }
+    }
+}
+
+/// Whether `id` is the process's standard output, which writes through the
+/// running interpreter's sink.
+fn is_process_stdout(id: usize) -> bool {
+    with_table(|t| {
+        t.channels
+            .get(&id)
+            .is_some_and(|c| c.device.is_process_stdout())
     })
+}
+
+thread_local! {
+    /// Whether the standard output channel is as it was opened, so that `puts`
+    /// with no channel may write to the sink without looking at it.
+    static STDOUT_PLAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// See [`STDOUT_PLAIN`].
+pub(crate) fn stdout_is_plain() -> bool {
+    STDOUT_PLAIN.get()
 }
 
 /// `Tcl_WriteChars` (`generic/tclIO.c:4171-4218`), plus the buffering decision
 /// `WriteChars` makes: `none` reaches the device at once, `line` when the text
-/// completes a line, `full` when the buffer passes `-buffersize`.
+/// completes a line, and `full` a whole buffer at a time. The characters before
+/// one the encoding does not have are written before it is refused.
 ///
 /// `sink` is the running interpreter's output, and is used for the standard
 /// output channel only — see [`StdDevice`].
 pub(crate) fn write_id(id: usize, text: &str, sink: Option<&Output>) -> Result<(), String> {
-    let to_sink = with_table(|t| {
-        t.channels
-            .get(&id)
-            .is_some_and(|c| c.name == "stdout" && c.device.type_name() == "file")
-    });
-    if to_sink {
-        if let Some(out) = sink {
-            let translated = with_channel(id, |c| Ok(translate_out(c.output_translation, text)))?;
-            out.write(&translated);
-            return Ok(());
-        }
+    let (name, bytes, illegal) = with_channel(id, |c| {
+        let (bytes, illegal) = encode(c, &translate_out(c.output_translation, text))?;
+        Ok((c.name.clone(), bytes, illegal))
+    })?;
+    let failed = |reason: String| format!("error writing \"{name}\": {reason}");
+    let outcome = match illegal {
+        true => Err(failed(crate::cmd_encoding::ILLEGAL_SEQUENCE.to_string())),
+        false => Ok(()),
+    };
+    if let Some(out) = sink.filter(|_| is_process_stdout(id)) {
+        out.write_bytes(&bytes);
+        return outcome;
     }
     let ready = with_channel(id, |c| {
-        let translated = translate_out(c.output_translation, text);
-        let name = c.name.clone();
-        c.out.extend_from_slice(
-            &encode(c.encoding, &translated)
-                .map_err(|e| format!("error writing \"{name}\": {e}"))?,
-        );
-        Ok(match c.buffering {
-            Buffering::None => true,
-            Buffering::Line => translated.contains('\n'),
-            Buffering::Full => c.out.len() as i64 >= c.buffer_size,
-        })
+        // `WillWrite`: a file read ahead of the script is written where the
+        // script is.
+        if c.readable() && c.device.seekable() {
+            let ahead = buffered_input(c) as i64;
+            if ahead > 0 {
+                c.device.seek(-ahead, Whence::Current)?;
+            }
+            c.raw.clear();
+        }
+        c.out.extend_from_slice(&bytes);
+        let ready = match c.buffering {
+            Buffering::None => c.out.len(),
+            Buffering::Line if bytes.contains(&b'\n') => c.out.len(),
+            _ => c.out.len() - c.out.len() % c.buffer_size as usize,
+        };
+        Ok(ready)
     })?;
-    if ready {
-        flush_id(id, sink)?;
-    }
-    Ok(())
+    flush_bytes(id, ready).map_err(failed)?;
+    outcome
 }
 
 /// Hand every channel's buffered output to its device, as `Tcl_Finalize` does
@@ -1022,38 +1438,69 @@ pub(crate) fn write_id(id: usize, text: &str, sink: Option<&Output>) -> Result<(
 pub fn flush_all() {
     let ids: Vec<usize> = with_table(|t| t.channels.keys().copied().collect());
     for id in ids {
+        drain(id);
         let _ = flush_id(id, None);
     }
 }
 
+/// Have the next flush of `id` wait for the device to take all of it.
+fn drain(id: usize) {
+    let _ = with_channel(id, |c| match c.out.is_empty() {
+        true => Ok(()),
+        false => {
+            c.blocking = true;
+            c.copying = false;
+            c.device.set_blocking(true)
+        }
+    });
+}
+
 /// `Tcl_Flush` (`generic/tclIO.c:6920`): hand everything buffered to the device.
 fn flush_id(id: usize, sink: Option<&Output>) -> Result<(), String> {
-    let pending = with_table(|t| {
-        t.channels
-            .get_mut(&id)
-            .map(|c| std::mem::take(&mut c.out))
-            .unwrap_or_default()
-    });
-    if pending.is_empty() {
-        // The standard output channel writes straight through to the sink, so
-        // a flush of it is a flush of that sink.
-        if let (Some(out), true) = (sink, name_of(id).as_deref() == Some("stdout")) {
-            out.flush();
-        }
+    if let Some(out) = sink.filter(|_| is_process_stdout(id)) {
+        out.flush();
+    }
+    let all = with_table(|t| t.channels.get(&id).map_or(0, |c| c.out.len()));
+    flush_bytes(id, all)
+}
+
+/// Hand the first `count` buffered bytes to the device. What a device that does
+/// not block has no room for stays buffered, and goes when the event loop finds
+/// the channel writable (`BG_FLUSH_SCHEDULED`).
+fn flush_bytes(id: usize, count: usize) -> Result<(), String> {
+    if count == 0 {
         return Ok(());
     }
-    with_device_detached(id, |device| {
-        let mut at = 0;
+    let (mut pending, waits) = with_channel(id, |c| {
+        c.flushing = false;
+        Ok((c.out.drain(..count).collect::<Vec<u8>>(), c.waits()))
+    })?;
+    let mut at = 0;
+    let outcome = with_device_detached(id, |device| {
         while at < pending.len() {
             match device.write(&pending[at..]) {
                 Ok(0) => return Err("channel is not writable".to_string()),
                 Ok(n) => at += n,
+                Err(e) if e == would_block() => match waits {
+                    true => wait_for(device.handle(TCL_WRITABLE), TCL_WRITABLE),
+                    false => return Ok(()),
+                },
                 Err(e) => return Err(e),
             }
         }
         Ok(())
     })
-    .unwrap_or(Ok(()))
+    .unwrap_or(Ok(()));
+    if outcome.is_ok() && at < pending.len() {
+        pending.drain(..at);
+        with_channel(id, |c| {
+            pending.append(&mut c.out);
+            c.out = pending;
+            c.flushing = true;
+            Ok(())
+        })?;
+    }
+    outcome
 }
 
 // ── options ──────────────────────────────────────────────────────────────
@@ -1082,17 +1529,34 @@ const GENERIC_OPTIONS: &[&str] = &[
     "-translation",
 ];
 
-/// `Tcl_GetChannelOption` (`generic/tclIO.c:7966`) for the generic options.
+/// The full name of the generic option `name` abbreviates (`HaveOpt`,
+/// `generic/tclIO.c:7862`): each needs a number of characters of its own.
+/// Anything else is left as it is, for the driver.
+fn generic_option(name: &str) -> &str {
+    GENERIC_OPTIONS
+        .iter()
+        .find(|option| {
+            let least = match **option {
+                "-buffering" | "-buffersize" => 7,
+                "-profile" | "-translation" => 1,
+                _ => 2,
+            };
+            name.len() > least && option.starts_with(name)
+        })
+        .copied()
+        .unwrap_or(name)
+}
+
+/// `Tcl_GetChannelOption` (`generic/tclIO.c:7966`): a generic option, or one of
+/// the driver's own.
 pub fn get_option(id: usize, option: &str) -> Result<String, String> {
-    with_channel(id, |c| match option {
+    with_channel(id, |c| match generic_option(option) {
         "-blocking" => Ok(if c.blocking { "1" } else { "0" }.to_string()),
         "-buffering" => Ok(c.buffering.name().to_string()),
         "-buffersize" => Ok(c.buffer_size.to_string()),
         "-encoding" => Ok(c.encoding.name().to_string()),
-        // Reported at the value `Tcl_CreateChannel` sets and never changed,
-        // because setting it is refused below (`generic/tclIO.c:1684`).
-        "-eofchar" => Ok(String::new()),
-        "-profile" => Ok("strict".to_string()),
+        "-eofchar" => Ok(c.eof_char.map(String::from).unwrap_or_default()),
+        "-profile" => Ok(c.profile.name().to_string()),
         "-translation" => Ok(match (c.readable(), c.writable()) {
             // A read-write channel reports both halves as a two-element list
             // (`generic/tclIO.c`'s `-translation` arm).
@@ -1104,24 +1568,36 @@ pub fn get_option(id: usize, option: &str) -> Result<String, String> {
             (true, false) => c.input_translation.name().to_string(),
             _ => c.output_translation.name().to_string(),
         }),
-        other => Err(bad_option(other)),
+        other => match c.device.get_option(other) {
+            Some(answer) => answer,
+            None => Err(bad_option(other, c.device.options().readable)),
+        },
     })
 }
 
 /// The wording `Tcl_BadChannelOption` produces for a name no option matches
-/// (`generic/tclIO.c:7876-7912`), with the driver's own options appended —
-/// which for a file is `-stat`.
-fn bad_option(name: &str) -> String {
+/// (`generic/tclIO.c:7876-7912`), with the driver's own options appended.
+fn bad_option(name: &str, own: &[&str]) -> String {
+    let names = [GENERIC_OPTIONS, own].concat();
+    let (last, head) = names.split_last().expect("the generic options");
     format!(
-        "bad option \"{name}\": should be one of -blocking, -buffering, \
-         -buffersize, -encoding, -eofchar, -profile, -translation, or -stat"
+        "bad option \"{name}\": should be one of {}, or {last}",
+        head.join(", ")
     )
 }
 
-/// `Tcl_SetChannelOption` (`generic/tclIO.c:8179-8471`) for the generic
-/// options, refusing by name the ones whose machinery is not here.
+/// A boolean word, refused in `Tcl_GetBoolean`'s wording.
+pub(crate) fn boolean(word: &str) -> Result<bool, String> {
+    crate::cmd_namespace::boolean(word).map_err(|e| e.msg)
+}
+
+/// `Tcl_SetChannelOption` (`generic/tclIO.c:8179-8471`): a generic option, or
+/// one of the driver's own.
 pub fn set_option(id: usize, option: &str, value: &str) -> Result<(), String> {
-    match option {
+    if std_channel_is(id, TCL_STDOUT) {
+        STDOUT_PLAIN.set(false);
+    }
+    match generic_option(option) {
         "-translation" => set_translation(id, value),
         "-encoding" => {
             let encoding = match value {
@@ -1144,6 +1620,7 @@ pub fn set_option(id: usize, option: &str, value: &str) -> Result<(), String> {
                 },
             };
             with_channel(id, |c| {
+                resync(c);
                 c.encoding = encoding;
                 Ok(())
             })
@@ -1165,31 +1642,56 @@ pub fn set_option(id: usize, option: &str, value: &str) -> Result<(), String> {
             })
         }
         "-buffersize" => {
-            let size: i64 = value
-                .parse()
-                .map_err(|_| format!("expected integer but got \"{value}\""))?;
+            set_buffer_size(id, crate::list::wide(value)?);
+            Ok(())
+        }
+        "-blocking" => {
+            let on = boolean(value)?;
             with_channel(id, |c| {
-                c.buffer_size = size.clamp(1, 1 << 20);
+                c.device.set_blocking(on)?;
+                c.blocking = on;
                 Ok(())
             })
         }
-        "-blocking" => match value {
-            "1" | "yes" | "true" | "on" => with_channel(id, |c| {
-                c.blocking = true;
+        "-eofchar" => {
+            // The two-element form is the one Tcl 8 had, with nothing for the
+            // output side.
+            let mut chars = value.strip_suffix(" {}").unwrap_or(value).chars();
+            let eof_char = match (chars.next(), chars.next()) {
+                (None, _) => None,
+                (Some(ch), None) if ch.is_ascii() => Some(ch),
+                _ => {
+                    return Err(
+                        "bad value for -eofchar: must be non-NUL ASCII character".to_string()
+                    )
+                }
+            };
+            with_channel(id, |c| {
+                if c.readable() {
+                    c.eof_char = eof_char;
+                }
+                c.device_eof = false;
+                c.at_eof_char = false;
+                c.blocked = false;
                 Ok(())
-            }),
-            "0" | "no" | "false" | "off" => Err(
-                "non-blocking channels are not implemented in this frontend; \
-                 -blocking 0 is refused rather than accepted and ignored"
-                    .to_string(),
-            ),
-            other => Err(format!("expected boolean value but got \"{other}\"")),
-        },
-        "-eofchar" | "-profile" => Err(format!(
-            "{option} is not implemented in this frontend; it is reported at its \
-             default and refused when set"
-        )),
-        other => Err(bad_option(other)),
+            })
+        }
+        "-profile" => {
+            let profile = Profile::named(value)?;
+            with_channel(id, |c| {
+                resync(c);
+                c.profile = profile;
+                Ok(())
+            })
+        }
+        other => with_channel(id, |c| {
+            let own = c.device.options().writable;
+            match own.contains(&other) || own.is_empty() {
+                true => c.device.set_option(other, value),
+                false => None,
+            }
+            .unwrap_or_else(|| Err(bad_option(other, own)))
+        }),
     }
 }
 
@@ -1213,9 +1715,13 @@ fn set_translation(id: usize, value: &str) -> Result<(), String> {
     if readable {
         let (translation, binary) = parse_translation(read_mode, Translation::Auto)?;
         with_channel(id, |c| {
+            resync(c);
+            c.saw_cr = false;
             c.input_translation = translation;
             if binary {
                 c.encoding = Encoding::Iso8859_1;
+                c.eof_char = None;
+                c.at_eof_char = false;
             }
             Ok(())
         })?;
@@ -1225,6 +1731,7 @@ fn set_translation(id: usize, value: &str) -> Result<(), String> {
         with_channel(id, |c| {
             c.output_translation = translation;
             if binary {
+                resync(c);
                 c.encoding = Encoding::Iso8859_1;
             }
             Ok(())
@@ -1261,8 +1768,8 @@ fn parse_translation(word: &str, auto: Translation) -> Result<(Translation, bool
 
 /// `Tcl_CreateChannel`'s tail (`generic/tclIO.c:1751-1765`): a channel created
 /// while a standard slot is empty *and* has been consulted takes that slot,
-/// under that slot's name.
-pub fn adopt_empty_std_slot(id: usize) {
+/// under that slot's name. Answers whether it did.
+pub fn adopt_empty_std_slot(id: usize) -> bool {
     let taken = with_table(|t| {
         for (i, name) in ["stdin", "stdout", "stderr"].iter().enumerate() {
             if t.std[i].is_none() && t.std_initialized[i] {
@@ -1280,6 +1787,15 @@ pub fn adopt_empty_std_slot(id: usize) {
     if taken {
         register(id);
     }
+    taken
+}
+
+/// Register a channel a command opened: in the place of a standard channel the
+/// script closed, if it closed one, and otherwise under the name it has.
+pub(crate) fn open_as(id: usize) {
+    if !adopt_empty_std_slot(id) {
+        register(id);
+    }
 }
 
 /// `Tcl_WriteChars` / `Tcl_Write` / `Tcl_WriteObj` for a caller that has bytes
@@ -1292,7 +1808,7 @@ pub fn write_bytes(id: usize, bytes: &[u8]) -> Result<(), String> {
 
 /// `Tcl_ReadChars` (`generic/tclIO.c:5877`).
 pub fn read_chars(id: usize, count: Option<i64>) -> Result<String, String> {
-    read_id(id, count)
+    read_id(id, count).map_err(|e| e.message)
 }
 
 /// `Tcl_GetsObj` (`generic/tclIO.c:4601`).
@@ -1307,7 +1823,7 @@ pub fn flush(id: usize) -> Result<(), String> {
 
 /// `Tcl_Close` (`generic/tclIO.c`) by id.
 pub fn close(id: usize) -> Result<(), String> {
-    close_id(id)
+    close_id(id).map_err(|e| e.msg)
 }
 
 /// `Tcl_CloseEx` with `TCL_CLOSE_READ` or `TCL_CLOSE_WRITE`
@@ -1323,7 +1839,7 @@ pub fn half_close(id: usize, flags: i32) -> Result<(), String> {
         Ok(c.mode & (TCL_READABLE | TCL_WRITABLE))
     })?;
     if left == 0 {
-        return close_id(id);
+        return close(id);
     }
     Ok(())
 }
@@ -1335,13 +1851,7 @@ pub fn seek(id: usize, offset: i64, whence: Whence) -> Result<i64, String> {
 
 /// `Tcl_Tell` (`generic/tclIO.c:7330`).
 pub fn tell(id: usize) -> Result<i64, String> {
-    with_channel(id, |c| {
-        if !c.device.seekable() {
-            return Ok(-1);
-        }
-        let at = c.device.seek(0, Whence::Current)?;
-        Ok(at - c.pending.chars().count() as i64 - c.raw.len() as i64)
-    })
+    with_channel(id, position)
 }
 
 /// `Tcl_Eof` (`generic/tclIO.c:7604`).
@@ -1351,7 +1861,7 @@ pub fn at_eof(id: usize) -> bool {
 
 /// `Tcl_InputBuffered` (`generic/tclIO.c`).
 pub fn input_buffered(id: usize) -> usize {
-    with_channel(id, |c| Ok(c.pending.len() + c.raw.len())).unwrap_or(0)
+    with_channel(id, |c| Ok(buffered_input(c))).unwrap_or(0)
 }
 
 /// `Tcl_ChannelBuffered` (`generic/tclIO.c`): the output side of the same
@@ -1378,41 +1888,13 @@ pub fn set_buffer_size(id: usize, size: i64) {
     });
 }
 
-/// `Tcl_SetChannelOption`'s generic arms (`generic/tclIO.c:8225-8462`). An
-/// option no arm matches comes back as an error, and the caller then offers it
-/// to the driver as the C does (`:8463-8465`).
-pub fn set_channel_option(id: usize, option: &str, value: &str) -> Result<(), String> {
-    match set_option(id, option, value) {
-        Err(e) if e.starts_with("bad option ") => {
-            match with_channel(id, |c| Ok(c.device.set_option(option, value)))? {
-                Some(answer) => answer,
-                None => Err(e),
-            }
-        }
-        other => other,
-    }
-}
-
-/// `Tcl_GetChannelOption` (`generic/tclIO.c:7966`), with the same fall-through
-/// to the driver.
-pub fn get_channel_option(id: usize, option: &str) -> Result<String, String> {
-    match get_option(id, option) {
-        Err(e) if e.starts_with("bad option ") => {
-            match with_channel(id, |c| Ok(c.device.get_option(option)))? {
-                Some(answer) => answer,
-                None => Err(e),
-            }
-        }
-        other => other,
-    }
-}
-
-/// Every generic option as a name/value list, which is what
+/// Every option as a name/value list, which is what
 /// `Tcl_GetChannelOption` answers for a NULL option name
 /// (`generic/tclIO.c:7990-7995`).
 pub fn all_options(id: usize) -> Result<String, String> {
-    let mut parts = Vec::with_capacity(GENERIC_OPTIONS.len() * 2);
-    for option in GENERIC_OPTIONS {
+    let own = with_channel(id, |c| Ok(c.device.options().listed))?;
+    let mut parts = Vec::new();
+    for option in GENERIC_OPTIONS.iter().chain(own) {
         parts.push((*option).to_string());
         parts.push(get_option(id, option)?);
     }
@@ -1434,18 +1916,120 @@ pub fn instance_data(id: usize) -> Option<usize> {
 pub(crate) fn adopt_file(file: File) -> String {
     use std::os::fd::AsRawFd;
     let name = format!("file{}", file.as_raw_fd());
-    let id = create(
-        &name,
-        Box::new(FileDevice { file }),
-        TCL_READABLE | TCL_WRITABLE,
-    );
-    register(id);
+    let mode = TCL_READABLE | TCL_WRITABLE;
+    register(create(&name, Box::new(FileDevice::new(file)), mode));
     name
+}
+
+// ── what the event loop asks ─────────────────────────────────────────────
+
+/// What each channel waits for of its own: a server for connections, and a
+/// device that had no room for the rest of the output until it has.
+pub(crate) fn waiting() -> Vec<(usize, i32)> {
+    with_table(|t| {
+        let mut all = Vec::new();
+        for (id, c) in &t.channels {
+            if c.mode & (TCL_READABLE | TCL_WRITABLE) == 0 && c.device.type_name() == "tcp" {
+                all.push((*id, TCL_READABLE));
+            }
+            if c.flushing {
+                all.push((*id, TCL_WRITABLE));
+            }
+        }
+        all
+    })
+}
+
+/// The descriptors whose readiness is the channel's.
+pub(crate) fn handles(id: usize, direction: i32) -> Vec<i32> {
+    with_table(|t| {
+        let c = t.channels.get(&id);
+        c.map_or_else(Vec::new, |c| c.device.handles(direction))
+    })
+}
+
+/// Whether there is input an event may be raised for without the device
+/// having any: what was read ahead, unless the last input command wanted more.
+pub(crate) fn has_input(id: usize) -> bool {
+    with_channel(id, |c| {
+        Ok(!c.blocked && (c.at < c.text.len() || c.decoded < c.raw.len()))
+    })
+    .unwrap_or(false)
+}
+
+pub(crate) fn is_flushing(id: usize) -> bool {
+    with_table(|t| t.channels.get(&id).is_some_and(|c| c.flushing))
+}
+
+pub(crate) fn accept_on(id: usize) -> Option<(std::os::fd::OwnedFd, String)> {
+    with_table(|t| t.channels.get_mut(&id)?.device.accept())
+}
+
+/// The processes behind a channel `open |command` made.
+pub(crate) fn pids(id: usize) -> Vec<u32> {
+    with_table(|t| {
+        t.channels
+            .get(&id)
+            .map_or_else(Vec::new, |c| c.device.pids())
+    })
+}
+
+// ── what `fcopy` asks ────────────────────────────────────────────────────
+
+/// Put the two ends of a copy in the mode it needs: not blocking for one in
+/// the background, blocking for the other kind.
+pub(crate) fn begin_copy(input: usize, output: usize, background: bool) -> Result<(), String> {
+    for id in [input, output] {
+        with_channel(id, |c| {
+            c.copying = background;
+            c.device.set_blocking(!background)
+        })?;
+    }
+    Ok(())
+}
+
+/// Give both ends the mode their `-blocking` says.
+pub(crate) fn end_copy(input: usize, output: usize) {
+    for id in [input, output] {
+        let _ = with_channel(id, |c| {
+            c.copying = false;
+            c.device.set_blocking(c.blocking)
+        });
+    }
+}
+
+/// Up to `count` characters for a copy, and the error that cut them short.
+pub(crate) fn read_for_copy(id: usize, count: i64) -> (String, Option<String>) {
+    match read_until(id, Some(count)) {
+        Ok((text, stopped)) => (text, stopped.map(|(message, _)| message)),
+        Err(message) => (String::new(), Some(message)),
+    }
+}
+
+/// Write a copied buffer through to the device.
+pub(crate) fn write_for_copy(id: usize, text: &str, sink: &Output) -> Result<(), String> {
+    write_id(id, text, Some(sink))?;
+    flush_id(id, Some(sink))
+}
+
+/// `CheckChannelErrors`: a channel a background copy is using is not the
+/// script's to use.
+fn not_copying(id: usize, mask: i32, name: &str) -> Result<(), String> {
+    if !crate::cmd_fileevent::is_copying(id, mask) {
+        return Ok(());
+    }
+    let what = if mask == TCL_READABLE {
+        "reading"
+    } else {
+        "writing"
+    };
+    let busy = crate::errorcode::errno_text(libc::EBUSY);
+    Err(format!("error {what} \"{name}\": {busy}"))
 }
 
 /// `Tcl_OpenFileChannel` (`generic/tclIOUtil.c:345`): the channel's name.
 pub fn open_file(path: &str, access: &str) -> Result<String, String> {
-    open(path, Some(access), None)
+    open(path, Some(access), None, None)
 }
 
 // ── the channel-handler slots ────────────────────────────────────────────
@@ -1509,6 +2093,9 @@ pub const COMMANDS: &[&str] = &[
     "tell",
     "fconfigure",
     "fblocked",
+    "fcopy",
+    "fileevent",
+    "socket",
     "chan",
 ];
 
@@ -1538,6 +2125,9 @@ pub(crate) fn compile(c: &mut Compiler, name: &str, args: &[Word]) -> Result<(),
             1,
             usize::MAX,
         ),
+        "fcopy" => return compile_fcopy(c, "fcopy", args),
+        "fileevent" => (ext::FILEEVENT, "fileevent channel event ?script?", 2, 3),
+        "socket" => (ext::SOCKET, "", 0, usize::MAX),
         "gets" => return compile_gets(c, args),
         other => return c.error(format!("invalid command name \"{other}\"")),
     };
@@ -1549,6 +2139,23 @@ pub(crate) fn compile(c: &mut Compiler, name: &str, args: &[Word]) -> Result<(),
     }
     let argc = u8::try_from(args.len()).map_err(|_| c.err("too many arguments for one command"))?;
     c.emit(Op::Extended(id, argc), 1 - args.len() as i32);
+    Ok(())
+}
+
+/// `fcopy input output ?-size size? ?-command callback?`.
+fn compile_fcopy(c: &mut Compiler, name: &str, args: &[Word]) -> Result<(), CompileError> {
+    if !matches!(args.len(), 2 | 4 | 6) {
+        return c.error(format!(
+            "wrong # args: should be \"{name} input output ?-size size? ?-command callback?\""
+        ));
+    }
+    for arg in args {
+        c.word(arg)?;
+    }
+    c.emit(
+        Op::Extended(ext::FCOPY, args.len() as u8),
+        1 - args.len() as i32,
+    );
     Ok(())
 }
 
@@ -1611,6 +2218,11 @@ fn compile_chan(c: &mut Compiler, args: &[Word]) -> Result<(), CompileError> {
         "blocked" => (ext::BLOCKED, "blocked channel", 1, 1),
         "isbinary" => (ext::ISBINARY, "isbinary channel", 1, 1),
         "names" => (ext::NAMES, "names ?pattern?", 0, 1),
+        "event" => (ext::FILEEVENT, "event channel event ?script?", 2, 3),
+        "pending" => (ext::PENDING, "pending mode channel", 2, 2),
+        "pipe" => (ext::PIPE, "pipe ", 0, 0),
+        "truncate" => (ext::TRUNCATE, "truncate channel ?length?", 1, 2),
+        "copy" => return compile_fcopy(c, "chan copy", rest),
         "gets" => {
             if !(1..=2).contains(&rest.len()) {
                 return c.error(usage("gets channel ?varName?"));
@@ -1626,7 +2238,7 @@ fn compile_chan(c: &mut Compiler, args: &[Word]) -> Result<(), CompileError> {
         }
         other => {
             return c.error(format!(
-                "chan {other} is not supported yet: it needs a channel driver or an event source this frontend does not have"
+                "chan {other} is not supported yet: it needs a channel driver written in Tcl"
             ))
         }
     };
@@ -1683,7 +2295,7 @@ pub(crate) fn compile_puts(
 
 /// The channel ops. `sink` is the running interpreter's output, which the
 /// standard output channel writes through.
-pub(crate) fn run(vm: &mut VM, id: u16, arg: u8, sink: &Output) -> Result<(), String> {
+pub(crate) fn run(vm: &mut VM, id: u16, arg: u8, sink: &Output) -> Result<(), TclError> {
     // Every op but one takes its stack depth from the inline operand.
     // [`ext::CH_PUTS`] spends that operand on `-nonewline` instead, and always
     // has the channel and the string below it.
@@ -1700,13 +2312,19 @@ pub(crate) fn run(vm: &mut VM, id: u16, arg: u8, sink: &Output) -> Result<(), St
             &text(0),
             operands.get(1).map(|_| text(1)).as_deref(),
             operands.get(2).map(|_| text(2)).as_deref(),
+            Some(sink),
         )?)),
         ext::CLOSE => {
+            // What a command still has to write comes after the script's own.
+            if lookup(&text(0)).is_some_and(|id| !pids(id).is_empty()) {
+                sink.flush();
+            }
             close_command(&text(0), operands.get(1).map(|_| text(1)).as_deref())?;
             empty()
         }
         ext::GETS => {
             let channel = resolve_readable(&text(0))?;
+            not_copying(channel, TCL_READABLE, &text(0))?;
             let line = gets_id(channel)?;
             match operands.get(2) {
                 None => Value::Str(Arc::new(line.unwrap_or_default())),
@@ -1725,6 +2343,7 @@ pub(crate) fn run(vm: &mut VM, id: u16, arg: u8, sink: &Output) -> Result<(), St
         ext::READ => read_command(operands.len(), &text)?,
         ext::CH_PUTS => {
             let channel = resolve_writable(&text(0))?;
+            not_copying(channel, TCL_WRITABLE, &text(0))?;
             let mut out = text(1);
             if arg == 1 {
                 out.push('\n');
@@ -1734,7 +2353,8 @@ pub(crate) fn run(vm: &mut VM, id: u16, arg: u8, sink: &Output) -> Result<(), St
         }
         ext::FLUSH => {
             let channel = resolve_writable(&text(0))?;
-            flush_id(channel, Some(sink))?;
+            flush_id(channel, Some(sink))
+                .map_err(|e| format!("error flushing \"{}\": {e}", text(0)))?;
             empty()
         }
         ext::EOF => Value::Int(i64::from(eof_id(resolve(&text(0))?)?)),
@@ -1742,7 +2362,7 @@ pub(crate) fn run(vm: &mut VM, id: u16, arg: u8, sink: &Output) -> Result<(), St
             seek_command(&text(0), &text(1), operands.get(2).map(|_| text(2)))?;
             empty()
         }
-        ext::TELL => Value::Int(tell_command(&text(0))?),
+        ext::TELL => Value::Int(tell(resolve(&text(0))?)?),
         ext::FCONFIGURE => {
             let rest: Vec<String> = (1..operands.len()).map(text).collect();
             Value::Str(Arc::new(fconfigure(&text(0), &rest)?))
@@ -1755,14 +2375,41 @@ pub(crate) fn run(vm: &mut VM, id: u16, arg: u8, sink: &Output) -> Result<(), St
             Value::Int(i64::from(with_channel(id, |c| Ok(c.is_binary()))?))
         }
         ext::BLOCKED => {
-            // No channel here is non-blocking (`fconfigure -blocking 0` is
-            // refused), so a read never leaves the blocked flag set.
-            resolve_readable(&text(0))?;
-            Value::Int(0)
+            let id = resolve_readable(&text(0))?;
+            Value::Int(i64::from(with_channel(id, |c| Ok(c.blocked))?))
         }
-        other => return Err(format!("unknown channel op {other}")),
+        ext::FILEEVENT => {
+            let words: Vec<String> = (0..operands.len()).map(text).collect();
+            Value::Str(Arc::new(crate::cmd_fileevent::fileevent(&words)?))
+        }
+        ext::FCOPY => {
+            let words: Vec<String> = (0..operands.len()).map(text).collect();
+            Value::Str(Arc::new(crate::cmd_fileevent::fcopy(&words, sink)?))
+        }
+        ext::SOCKET => {
+            let words: Vec<String> = (0..operands.len()).map(text).collect();
+            Value::Str(Arc::new(crate::cmd_socket::socket(&words)?))
+        }
+        ext::PENDING => Value::Int(pending_command(&text(0), &text(1))?),
+        ext::PIPE => Value::Str(Arc::new(pipe_command()?)),
+        ext::TRUNCATE => {
+            truncate_command(&text(0), operands.get(1).map(|_| text(1)).as_deref())?;
+            empty()
+        }
+        other => return Err(format!("unknown channel op {other}").into()),
     };
     vm.push(result);
+    Ok(())
+}
+
+/// `puts ?-nonewline? string`, through the standard output channel.
+pub(crate) fn puts(vm: &mut VM, newline: u8, sink: &Output) -> Result<(), TclError> {
+    let mut text = to_tcl_string(&vm.pop());
+    if newline == 1 {
+        text.push('\n');
+    }
+    write_id(resolve_writable("stdout")?, &text, Some(sink))?;
+    vm.push(empty());
     Ok(())
 }
 
@@ -1936,27 +2583,42 @@ fn open_permissions(word: &str) -> Result<u32, String> {
     }
 }
 
-/// `open fileName ?access? ?permissions?`, less the pipe form.
+/// `open fileName ?access? ?permissions?`.
 ///
 /// The channel's name is `file` followed by the descriptor number, which is
 /// what `TclpOpenFileChannel` builds it from
 /// (`unix/tclUnixChan.c:1845`, `:1859`) — so a script that prints a channel
 /// name prints the same name tclsh does.
-fn open(path: &str, access: Option<&str>, permissions: Option<&str>) -> Result<String, String> {
+fn open(
+    path: &str,
+    access: Option<&str>,
+    permissions: Option<&str>,
+    sink: Option<&Output>,
+) -> Result<String, String> {
     // The permissions are read before the file name is looked at, as
     // `Tcl_OpenObjCmd` does.
     let prot = permissions
         .map(open_permissions)
         .transpose()?
         .unwrap_or(0o666);
-    if path.starts_with('|') {
-        return Err(
-            "opening a command pipeline is not implemented in this frontend; \
-             open refuses it rather than opening a file named \"|…\""
-                .to_string(),
-        );
-    }
     let m = get_open_mode(access.unwrap_or("r"))?;
+    let mode = match (m.read, m.write) {
+        (true, false) => TCL_READABLE,
+        (false, true) => TCL_WRITABLE,
+        _ => TCL_READABLE | TCL_WRITABLE,
+    };
+    if let Some(command) = path.strip_prefix('|') {
+        // The commands may write where the script does, after what it wrote.
+        if let Some(out) = sink {
+            out.flush();
+        }
+        let (device, fd) = crate::cmd_process::open_pipeline(
+            &crate::list::split(command)?,
+            mode & TCL_READABLE != 0,
+            mode & TCL_WRITABLE != 0,
+        )?;
+        return add_file(fd, device, mode, m.binary);
+    }
     let mut file = open_fd(path, &m, prot)
         .map_err(|e| format!("couldn't open \"{path}\": {}", errno_message(&e)))?;
     // `modeFlags & 1`: the caller seeks to the end once the channel exists
@@ -1970,22 +2632,69 @@ fn open(path: &str, access: Option<&str>, permissions: Option<&str>) -> Result<S
             )
         })?;
     }
-    let mode = match (m.read, m.write) {
-        (true, false) => TCL_READABLE,
-        (false, true) => TCL_WRITABLE,
-        _ => TCL_READABLE | TCL_WRITABLE,
-    };
-    let name = {
-        use std::os::fd::AsRawFd;
-        format!("file{}", file.as_raw_fd())
-    };
-    let id = create(&name, Box::new(FileDevice { file }), mode);
-    register(id);
-    // `CHANNEL_RAW_MODE` (`generic/tclIOUtil.c:2242`).
-    if m.binary {
-        fconfigure(&name, &["-translation".to_string(), "binary".to_string()])?;
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+    add_file(fd, Box::new(FileDevice::new(file)), mode, m.binary)
+}
+
+/// Open a channel named after the descriptor `fd`. `binary` is
+/// `CHANNEL_RAW_MODE` (`generic/tclIOUtil.c:2242`).
+fn add_file(fd: i32, device: Box<dyn Device>, mode: i32, binary: bool) -> Result<String, String> {
+    let id = create(&format!("file{fd}"), device, mode);
+    open_as(id);
+    if binary {
+        set_translation(id, "binary")?;
     }
-    Ok(name)
+    with_channel(id, |c| Ok(c.name.clone()))
+}
+
+/// `chan pipe` (`ChanPipeObjCmd`): the channels of a new pipe's two ends.
+fn pipe_command() -> Result<String, String> {
+    let (read, write) = crate::cmd_process::pipe().map_err(|e| e.msg)?;
+    let mut names = Vec::new();
+    for (file, mode) in [(read, TCL_READABLE), (write, TCL_WRITABLE)] {
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+        names.push(add_file(fd, Box::new(FileDevice::new(file)), mode, false)?);
+    }
+    Ok(crate::list::join(&names))
+}
+
+/// `chan pending mode channel` (`ChanPendingObjCmd`).
+fn pending_command(mode: &str, name: &str) -> Result<i64, String> {
+    let input = match crate::cmd_string::resolve(mode, &["input", "output"]) {
+        Some(mode) => mode == "input",
+        None => return Err(format!("bad mode \"{mode}\": must be input or output")),
+    };
+    let id = resolve(name)?;
+    with_channel(id, |c| {
+        Ok(match input {
+            true if c.readable() => buffered_input(c) as i64,
+            false if c.writable() => c.out.len() as i64,
+            _ => -1,
+        })
+    })
+}
+
+/// `chan truncate channel ?length?` (`ChanTruncateObjCmd`): cut the file there,
+/// or where the channel stands, which is where it goes on standing.
+fn truncate_command(name: &str, length: Option<&str>) -> Result<(), String> {
+    let id = resolve(name)?;
+    let length = match length {
+        Some(word) => crate::list::wide(word)?,
+        None => tell(id)?,
+    };
+    if length < 0 {
+        return Err("cannot truncate to negative length of file".to_string());
+    }
+    let failed = |e: String| format!("error during truncate on \"{name}\": {e}");
+    flush_id(id, None).map_err(failed)?;
+    with_channel(id, |c| {
+        let at = position(c)?;
+        c.raw.clear();
+        if at >= 0 {
+            c.device.seek(at, Whence::Start)?;
+        }
+        c.device.truncate(length).map_err(failed)
+    })
 }
 
 /// open(2) with exactly the flags `TclGetOpenMode` decoded. `OpenOptions` is not
@@ -2027,43 +2736,55 @@ fn open_fd(path: &str, m: &OpenMode, prot: u32) -> std::io::Result<std::fs::File
 }
 
 /// `close channel ?direction?`.
-pub(crate) fn close_command(name: &str, direction: Option<&str>) -> Result<(), String> {
+pub(crate) fn close_command(name: &str, direction: Option<&str>) -> Result<(), TclError> {
     let id = resolve(name)?;
     if let Some(direction) = direction {
         let (want, side) = match direction {
-            "read" | "r" => (TCL_READABLE, "read"),
-            "write" | "w" => (TCL_WRITABLE, "write"),
-            other => return Err(format!("bad direction \"{other}\": must be read or write")),
+            "r" | "re" | "rea" | "read" => (TCL_READABLE, "read"),
+            "w" | "wr" | "wri" | "writ" | "write" => (TCL_WRITABLE, "write"),
+            other => return Err(format!("bad direction \"{other}\": must be read or write").into()),
         };
         let mode = mode_of(id);
         if mode & want == 0 {
             return Err(format!(
                 "Half-close of {side}-side not possible, side not opened or already closed"
-            ));
+            )
+            .into());
         }
         // A channel with only the named side open is closed outright, which is
         // what `Tcl_CloseEx` does once no side is left — `close $f r` on a
         // read-only channel is a plain close in tclsh, measured.
         //
-        // A genuine half-close of a read-write channel is refused. It needs a
-        // driver whose `close2Proc` honours `TCL_CLOSE_READ` /
-        // `TCL_CLOSE_WRITE` (`generic/tcl.h:1369-1370`), and neither device
-        // here has one — tclsh's own file driver has not either, and answers
-        // `close $f r` on a `w+` channel with an error.
+        // A genuine half-close is the driver's to make (`Tcl_CloseEx`,
+        // `generic/tclIO.c:3653-3660`).
         if mode & !want & (TCL_READABLE | TCL_WRITABLE) != 0 {
-            return Err(format!(
-                "half-closing the {side} side of a read-write channel is not \
-                 implemented in this frontend; no device here has a close2Proc \
-                 that honours it"
-            ));
+            if want == TCL_WRITABLE {
+                drain(id);
+                flush_id(id, None)?;
+            }
+            return with_channel(id, |c| {
+                c.device.close_side(want)?;
+                c.mode &= !want;
+                Ok(())
+            })
+            .map_err(TclError::plain);
         }
     }
-    unregister(id)
+    let last = with_table(|t| {
+        t.channels.get_mut(&id).is_some_and(|c| {
+            c.ref_count -= 1;
+            c.ref_count <= 0
+        })
+    });
+    match last {
+        true => close_id(id),
+        false => Ok(()),
+    }
 }
 
 /// `read channel ?numChars?` and `read ?-nonewline? channel`, which are two
 /// grammars over the same two words.
-fn read_command(argc: usize, text: &impl Fn(usize) -> String) -> Result<Value, String> {
+fn read_command(argc: usize, text: &impl Fn(usize) -> String) -> Result<Value, TclError> {
     let (name, count_word, nonewline) = match argc {
         1 => (text(0), None, false),
         2 if text(0) == "-nonewline" => (text(1), None, true),
@@ -2071,7 +2792,8 @@ fn read_command(argc: usize, text: &impl Fn(usize) -> String) -> Result<Value, S
         _ => {
             return Err("wrong # args: should be \"read channel ?numChars?\" or \
                  \"read ?-nonewline? channel\""
-                .to_string())
+                .to_string()
+                .into())
         }
     };
     // The channel is resolved and checked before `numChars` is read, which is
@@ -2089,7 +2811,16 @@ fn read_command(argc: usize, text: &impl Fn(usize) -> String) -> Result<Value, S
                 .ok_or_else(|| format!("expected non-negative integer but got \"{n}\""))?,
         ),
     };
-    let mut out = read_id(id, count)?;
+    not_copying(id, TCL_READABLE, &name)?;
+    let mut out = read_id(id, count).map_err(|e| {
+        let mut error = TclError::plain(e.message);
+        error.opts = e
+            .data
+            .map(|data| ("-data".to_string(), data))
+            .into_iter()
+            .collect();
+        error
+    })?;
     // One newline, not every trailing one: `read -nonewline` on a file ending
     // in two blank lines keeps the first of them. Measured against tclsh.
     if nonewline && out.ends_with('\n') {
@@ -2135,31 +2866,19 @@ fn seek_at(id: usize, offset: i64, whence: Whence) -> Result<i64, String> {
         }
         // The position the script asked for is a position in the *file*, and
         // what is buffered here was read past it, so it has to go first.
-        let buffered = c.pending.chars().count() as i64 + c.raw.len() as i64;
+        let buffered = buffered_input(c) as i64;
         let offset = if whence == Whence::Current {
             offset - buffered
         } else {
             offset
         };
         let at = c.device.seek(offset, whence)?;
-        c.pending.clear();
         c.raw.clear();
         c.device_eof = false;
+        c.at_eof_char = false;
+        c.blocked = false;
         c.saw_cr = false;
         Ok(at)
-    })
-}
-
-/// `tell channel` (`generic/tclIO.c:7330`): the device's position, less
-/// whatever was read ahead of the script.
-fn tell_command(name: &str) -> Result<i64, String> {
-    let id = resolve(name)?;
-    with_channel(id, |c| {
-        if !c.device.seekable() {
-            return Ok(-1);
-        }
-        let at = c.device.seek(0, Whence::Current)?;
-        Ok(at - c.pending.chars().count() as i64 - c.raw.len() as i64)
     })
 }
 
@@ -2167,14 +2886,7 @@ fn tell_command(name: &str) -> Result<i64, String> {
 fn fconfigure(name: &str, rest: &[String]) -> Result<String, String> {
     let id = resolve(name)?;
     match rest.len() {
-        0 => {
-            let mut parts = Vec::with_capacity(GENERIC_OPTIONS.len() * 2);
-            for option in GENERIC_OPTIONS {
-                parts.push((*option).to_string());
-                parts.push(get_option(id, option)?);
-            }
-            Ok(crate::list::join(&parts))
-        }
+        0 => all_options(id),
         1 => get_option(id, &rest[0]),
         n if n % 2 == 0 => {
             for pair in rest.chunks(2) {
@@ -2227,7 +2939,7 @@ mod tests {
     fn a_closed_channel_gives_its_name_back() {
         let path = std::env::temp_dir().join(format!("tclrs-chan-name-{}", std::process::id()));
         std::fs::write(&path, b"x").expect("write");
-        let name = open(path.to_str().expect("path"), None, None).expect("open");
+        let name = open(path.to_str().expect("path"), None, None, None).expect("open");
         assert!(lookup(&name).is_some());
         close_command(&name, None).expect("close");
         assert!(lookup(&name).is_none());
@@ -2238,29 +2950,24 @@ mod tests {
     /// across two fills stays one line ending — the reason `saw_cr` exists.
     #[test]
     fn auto_translation_joins_a_split_carriage_return() {
-        let mut c = Channel {
-            name: "test".to_string(),
-            device: Box::new(StdDevice {
+        let id = create(
+            "test",
+            Box::new(StdDevice {
                 kind: StdKind::In,
                 feed: None,
             }),
-            mode: TCL_READABLE,
-            ref_count: 0,
-            input_translation: Translation::Auto,
-            output_translation: Translation::Lf,
-            encoding: Encoding::Utf8,
-            buffering: Buffering::Full,
-            buffer_size: DEFAULT_BUFFER_SIZE,
-            blocking: true,
-            raw: Vec::new(),
-            pending: String::new(),
-            device_eof: false,
-            saw_cr: false,
-            out: Vec::new(),
-            handlers: Vec::new(),
-        };
-        translate_in(&mut c, "a\r");
-        translate_in(&mut c, "\nb\rc\nd");
-        assert_eq!(c.pending, "a\nb\nc\nd");
+            TCL_READABLE,
+        );
+        let (mut out, mut all) = (String::new(), usize::MAX);
+        with_channel(id, |c| {
+            for piece in ["a\r", "\nb\rc\nd"] {
+                c.raw.extend_from_slice(piece.as_bytes());
+                decode(c, false)?;
+                take(c, &mut out, &mut all, false);
+            }
+            Ok(())
+        })
+        .expect("the channel is open");
+        assert_eq!(out, "a\nb\nc\nd");
     }
 }
