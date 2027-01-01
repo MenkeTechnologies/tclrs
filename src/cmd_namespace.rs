@@ -2411,9 +2411,10 @@ pub struct Ensemble {
     subcommands: Vec<String>,
     /// `-prefixes`.
     prefixes: bool,
-    /// `-parameters` and `-unknown`, which dispatch refuses when set.
-    parameters: String,
-    unknown: String,
+    /// `-parameters`: what a call writes ahead of the subcommand.
+    parameters: Vec<String>,
+    /// `-unknown`: the command asked about a subcommand there is not.
+    unknown: Vec<String>,
 }
 
 /// `TclListObjGetElements` for an option value, as a `TclError`.
@@ -2498,8 +2499,8 @@ fn ensemble(reg: &mut Registry, here: &str, args: &[String]) -> Result<String, T
                 map: None,
                 subcommands: Vec::new(),
                 prefixes: true,
-                parameters: String::new(),
-                unknown: String::new(),
+                parameters: Vec::new(),
+                unknown: Vec::new(),
             };
             for pair in args[1..].chunks(2) {
                 let value = pair.get(1).map(String::as_str).unwrap_or("");
@@ -2559,24 +2560,25 @@ fn ensemble(reg: &mut Registry, here: &str, args: &[String]) -> Result<String, T
 /// the subcommand table is `-subcommands`, else the keys of `-map`, else the
 /// commands the namespace exports; the subcommand is looked up exactly and
 /// then, under `-prefixes`, as a unique prefix; and it runs as its `-map`
-/// prefix, or as the namespace's command of that name, followed by the rest of
-/// the arguments. `Ok(None)` when `name` is not an ensemble.
+/// prefix, or as the namespace's command of that name, followed by the values of
+/// the `-parameters` and the rest of the arguments. `Ok(None)` when `name` is not
+/// an ensemble. `reparse` is a second look, after the `-unknown` handler had its
+/// say: a subcommand still missing is then refused.
 pub(crate) fn ensemble_call(
     reg: &Registry,
     name: &str,
     args: &[String],
-) -> Result<Option<(String, Vec<String>)>, String> {
-    let Some(e) = reg.ensembles.get(&resolve("::", name)) else {
+    reparse: bool,
+) -> Result<Option<EnsembleCall>, String> {
+    let fqn = resolve("::", name);
+    let Some(e) = reg.ensembles.get(&fqn) else {
         return Ok(None);
     };
-    if !e.parameters.is_empty() || !e.unknown.is_empty() {
+    let leading = e.parameters.len();
+    let Some(sub) = args.get(leading) else {
+        let usage: String = e.parameters.iter().flat_map(|p| [p, " "]).collect();
         return Err(format!(
-            "ensemble \"{name}\": -parameters and -unknown are not supported yet"
-        ));
-    }
-    let Some((sub, rest)) = args.split_first() else {
-        return Err(format!(
-            "wrong # args: should be \"{name} subcommand ?arg ...?\""
+            "wrong # args: should be \"{name} {usage}subcommand ?arg ...?\""
         ));
     };
     let mut table: Vec<String> = if !e.subcommands.is_empty() {
@@ -2605,6 +2607,12 @@ pub(crate) fn ensemble_call(
         None
     };
     let Some(chosen) = chosen else {
+        if !e.unknown.is_empty() && !reparse {
+            let mut handler = e.unknown.clone();
+            handler.push(fqn);
+            handler.extend(args.iter().cloned());
+            return Ok(Some(EnsembleCall::Unknown { handler, leading }));
+        }
         if table.is_empty() {
             return Err(format!(
                 "unknown subcommand \"{sub}\": namespace {} does not export any commands",
@@ -2623,7 +2631,7 @@ pub(crate) fn ensemble_call(
         };
         return Err(format!("{what} \"{sub}\": must be {listed}"));
     };
-    let mut target = e
+    let mut words = e
         .map
         .iter()
         .flatten()
@@ -2632,11 +2640,49 @@ pub(crate) fn ensemble_call(
         .unwrap_or_else(|| vec![resolve(&e.ns, &chosen)]);
     // A command of the global namespace is reached by its plain name, which is
     // how this frontend's own commands are known.
-    if parent_of(&target[0]) == "::" {
-        target[0] = tail(&target[0]).to_string();
+    if parent_of(&words[0]) == "::" {
+        words[0] = tail(&words[0]).to_string();
     }
-    target.extend(rest.iter().cloned());
-    Ok(Some((chosen, target)))
+    Ok(Some(EnsembleCall::Run(EnsembleTarget::new(
+        words, args, leading, &chosen,
+    ))))
+}
+
+/// What a call to an ensemble command comes to.
+pub(crate) enum EnsembleCall {
+    Run(EnsembleTarget),
+    /// The `-unknown` handler is to be asked, as the command these words make.
+    Unknown {
+        handler: Vec<String>,
+        leading: usize,
+    },
+}
+
+/// The command an ensemble's subcommand stands for.
+pub(crate) struct EnsembleTarget {
+    pub words: Vec<String>,
+    /// How many of `words` stand for the subcommand and what goes ahead of it,
+    /// which a usage message spells as `called`.
+    pub replaced: usize,
+    /// The `-parameters` values and the subcommand's full name.
+    pub called: String,
+}
+
+impl EnsembleTarget {
+    /// `prefix` in the place of `args`' subcommand `sub`, which `leading` words
+    /// precede.
+    pub(crate) fn new(prefix: Vec<String>, args: &[String], leading: usize, sub: &str) -> Self {
+        let mut words = prefix;
+        words.extend(args[..leading].iter().cloned());
+        let replaced = words.len();
+        words.extend(args[leading + 1..].iter().cloned());
+        let called: String = args[..leading].iter().flat_map(|p| [p, " "]).collect();
+        EnsembleTarget {
+            words,
+            replaced,
+            called: called + sub,
+        }
+    }
 }
 
 /// `Tcl_GetIndexFromObj(… "option" …)` over an ensemble's option names, unique
@@ -2686,10 +2732,10 @@ fn set_option(e: &mut Ensemble, here: &str, opt: &str, value: &str) -> Result<()
             }
             e.map = (!map.is_empty()).then_some(map);
         }
-        "-parameters" => e.parameters = value.to_string(),
+        "-parameters" => e.parameters = words(value)?,
         "-prefixes" => e.prefixes = boolean(value)?,
         "-subcommands" => e.subcommands = words(value)?,
-        "-unknown" => e.unknown = value.to_string(),
+        "-unknown" => e.unknown = words(value)?,
         _ => unreachable!("options are resolved against the table first"),
     }
     Ok(())
@@ -2708,9 +2754,9 @@ fn option_value(e: &Ensemble, opt: &str) -> String {
             crate::list::join(&map)
         }
         "-namespace" => e.ns.clone(),
-        "-parameters" => e.parameters.clone(),
+        "-parameters" => crate::list::join(&e.parameters),
         "-prefixes" => u8::from(e.prefixes).to_string(),
         "-subcommands" => crate::list::join(&e.subcommands),
-        _ => e.unknown.clone(),
+        _ => crate::list::join(&e.unknown),
     }
 }

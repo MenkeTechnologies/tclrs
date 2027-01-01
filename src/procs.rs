@@ -60,7 +60,7 @@ use std::sync::Arc;
 
 use fusevm::{Frame, Op, Value, VM};
 
-use crate::cmd_namespace::{resolve, tail, Link};
+use crate::cmd_namespace::{ensemble_call, resolve, tail, EnsembleCall, EnsembleTarget, Link};
 use crate::compiler::{ext, literal_value, CompileError, Compiler, Scope};
 use crate::list;
 use crate::parser::{Script, Word};
@@ -529,6 +529,81 @@ fn unknown(
     call_sync(interp, vm, &words, ns, Some(&declared))
 }
 
+/// The command a call to the ensemble `name` runs, asking its `-unknown` handler
+/// about a subcommand it does not have (`EnsembleUnknownCallback`,
+/// `generic/tclEnsemble.c`). `None` when `name` is not an ensemble.
+fn ensemble_target(
+    interp: &Shared,
+    vm: &mut VM,
+    name: &str,
+    args: &[Value],
+) -> Result<Option<EnsembleTarget>, TclError> {
+    let text: Vec<String> = args.iter().map(to_tcl_string).collect();
+    let look = |reparse| {
+        let state = interp.lock().expect("interpreter lock");
+        ensemble_call(&state.ns, name, &text, reparse).map_err(TclError::plain)
+    };
+    let (handler, leading) = match look(false)? {
+        Some(EnsembleCall::Unknown { handler, leading }) => (handler, leading),
+        Some(EnsembleCall::Run(target)) => return Ok(Some(target)),
+        None => return Ok(None),
+    };
+    let noted = |e: TclError, note: &str| {
+        let info = format!("{}\n    {note}", e.error_info().0);
+        let info = crate::errinfo::preset(info, e.info.as_deref());
+        TclError {
+            info: Some(Box::new(info)),
+            ..e
+        }
+    };
+    let words: Vec<Value> = handler
+        .iter()
+        .map(|w| Value::Str(Arc::new(w.clone())))
+        .collect();
+    let declared = crate::cmd_scope::running_declared(vm);
+    let answer = match call_sync(interp, vm, &words, None, Some(&declared)) {
+        Ok(answer) => answer,
+        Err(e) => {
+            let code = match e.visible_code() {
+                crate::runtime::TCL_ERROR => {
+                    return Err(noted(e, "(ensemble unknown subcommand handler)"))
+                }
+                crate::runtime::TCL_RETURN => "return".to_string(),
+                crate::runtime::TCL_BREAK => "break".to_string(),
+                crate::runtime::TCL_CONTINUE => "continue".to_string(),
+                other => other.to_string(),
+            };
+            let mut bad = TclError::plain(format!(
+                "unknown subcommand handler returned bad code: {code}"
+            ));
+            bad.errorcode = Some("TCL ENSEMBLE UNKNOWN_RESULT".to_string());
+            let note = format!(
+                "result of ensemble unknown subcommand handler: {}",
+                list::join(&handler)
+            );
+            return Err(noted(bad, &note));
+        }
+    };
+    let prefix = list::split(&to_tcl_string(&answer)).map_err(|e| {
+        noted(
+            TclError::plain(e),
+            "while parsing result of ensemble unknown subcommand handler",
+        )
+    })?;
+    if !prefix.is_empty() {
+        return Ok(Some(EnsembleTarget::new(
+            prefix,
+            &text,
+            leading,
+            &text[leading],
+        )));
+    }
+    Ok(match look(true)? {
+        Some(EnsembleCall::Run(target)) => Some(target),
+        _ => None,
+    })
+}
+
 /// Evaluate the command `words` spells where `vm`'s running command stands, its
 /// name resolving from the namespace `ns` first.
 pub(crate) fn call_in_place(
@@ -821,19 +896,16 @@ fn foreign(interp: &Shared, vm: &mut VM, name: &str, args: &[Value]) -> Result<(
         return Ok(());
     }
     // An ensemble command decides its callee only now, from its subcommand.
-    let target = {
-        let state = interp.lock().expect("interpreter lock");
-        let text: Vec<String> = args.iter().map(to_tcl_string).collect();
-        crate::cmd_namespace::ensemble_call(&state.ns, name, &text).map_err(TclError::plain)?
-    };
-    if let Some((sub, words)) = target {
+    if let Some(target) = ensemble_target(interp, vm, name, args)? {
+        let EnsembleTarget {
+            words,
+            replaced,
+            called,
+        } = target;
+        let prefix = words[..replaced].to_vec();
         let words: Vec<Value> = words.into_iter().map(|w| Value::Str(Arc::new(w))).collect();
         let callee = to_tcl_string(&words[0]);
         let defined = defined_proc(interp, &callee);
-        let prefix: Vec<String> = words[..words.len() + 1 - args.len()]
-            .iter()
-            .map(to_tcl_string)
-            .collect();
         let outcome = if defined.is_none() && reaches_builtin(interp, None, &callee) {
             // Its variables are those of the frame the ensemble was called in.
             let declared = crate::cmd_scope::running_declared(vm);
@@ -841,7 +913,7 @@ fn foreign(interp: &Shared, vm: &mut VM, name: &str, args: &[Value]) -> Result<(
         } else {
             dispatch(interp, vm, &callee, &words[1..], 0, defined, None)
         };
-        let called = format!("{name} {sub}");
+        let called = format!("{name} {called}");
         return outcome.map_err(|e| e.usage_of(&prefix, &called));
     }
     #[cfg(feature = "tk")]

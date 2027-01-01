@@ -651,8 +651,7 @@ approximated, and nothing is silently mis-run.
   later script is compiled, because an access to a traced global is lowered
   through the computed-name ops, which resolve the variable when they run and
   fire the traces. So a trace added through a *computed* variable name does not
-  fire for accesses compiled before it ran, and not modelled at all are the
-  `array` operation (`array set` and `array names` on a traced array),
+  fire for accesses compiled before it ran, and not modelled at all are
   traces on a procedure's own locals or on a name reached through `upvar`,
   a loop variable (`foreach`, `lmap`), and `enterstep` / `leavestep`. An
   execution trace makes the command's call synchronous so `leave` can be told
@@ -769,6 +768,9 @@ approximated, and nothing is silently mis-run.
     the bare words, or carry a `CALL` twice.
   - An error an execution `enter` trace raises is reported against the traced
     command rather than the trace.
+  - `-errorline` counts from the top-level command, not from the body, for a
+    `catch` with a result variable that is nested in another body of the
+    outermost script.
   - tclsh compiles `foreach`, `lmap`, `dict for`/`map`/`with`/`update` and
     `try` only inside a procedure body, where they log no container of their
     own; this frontend follows that rule by whether the command was lowered
@@ -805,8 +807,8 @@ approximated, and nothing is silently mis-run.
 - **A computed `namespace upvar` namespace or `otherVar`.** Written out, the
   command is the `upvar #0` to the fully qualified name, and is lowered as that.
 - **Child interpreters.** `interp` works on the one interpreter a script runs in:
-  `alias`, `aliases`, `eval`, `exists`, `issafe`, `children` and `hidden` by the
-  path `{}`. `interp create`, and every subcommand that needs a child, is
+  `alias`, `aliases`, `bgerror`, `eval`, `exists`, `issafe`, `children` and
+  `hidden` by the path `{}`. `interp create`, and every subcommand that needs a child, is
   `"interp create" is not supported yet` when it runs.
 - **A computed `namespace import` pattern.** The imported name decides which
   procedure a call reaches, and that is decided while compiling.
@@ -814,15 +816,14 @@ approximated, and nothing is silently mis-run.
   is compiled into the script, so `info level` in it is 0 and `uplevel 1` is `bad
   level "1"`; in tclsh the body has a frame of its own, as it has here inside a
   procedure.
-- **Ensembles with `-parameters` or `-unknown`.** A call through an ensemble
-  command is dispatched when it runs (`ensemble_call` in `src/cmd_namespace.rs`,
-  a port of `TclEnsembleImplementationCmd`): the table is `-subcommands`, the
+- **Ensembles created under a relative name inside a namespace.** A call
+  through an ensemble command is dispatched when it runs (`ensemble_call` in
+  `src/cmd_namespace.rs`, a port of `TclEnsembleImplementationCmd`): the table is `-subcommands`, the
   keys of `-map` or the namespace's exports, a subcommand matches exactly or as
   a unique prefix under `-prefixes`, and the call runs as its `-map` prefix or
   the namespace's command; `namespace ensemble configure` reads one option or
   all of them and sets options, with `Tcl_GetIndexFromObj`'s prefix matching on
-  the subcommand and option names. An ensemble configured with `-parameters` or
-  `-unknown` is refused when called. The ensemble command is looked up from the
+  the subcommand and option names. The ensemble command is looked up from the
   global namespace, so one created inside a namespace under a relative
   `-command` name is reached by its qualified name.
 - **A coroutine named by the empty string** is refused; tclsh creates it.
