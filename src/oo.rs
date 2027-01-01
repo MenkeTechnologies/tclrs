@@ -2298,23 +2298,25 @@ fn run_builtin(
                 return Err(wrong_args(&usage_of(usage, "originObject")));
             };
             let origin = to_tcl_string(origin);
-            let mut state = lock(interp);
-            let from = state
-                .oo
-                .lookup(&origin, ns)
-                .ok_or_else(|| not_an_object(&origin))?;
-            let from_key = format!("{}::", store_key(&state.oo.obj(from).ns));
-            let to_key = format!("{}::", store_key(&state.oo.ns_of(obj)));
-            let copies: Vec<(String, Value)> = state
-                .globals
-                .iter()
-                .filter_map(|(k, v)| {
-                    let rest = k.strip_prefix(&from_key)?;
-                    (!rest.contains("::")).then(|| (format!("{to_key}{rest}"), v.clone()))
-                })
-                .collect();
-            state.globals.extend(copies);
-            Ok(val(""))
+            crate::runtime::with_written_back(interp, vm, |interp| {
+                let mut state = lock(interp);
+                let from = state
+                    .oo
+                    .lookup(&origin, ns)
+                    .ok_or_else(|| not_an_object(&origin))?;
+                let from_key = format!("{}::", store_key(&state.oo.obj(from).ns));
+                let to_key = format!("{}::", store_key(&state.oo.ns_of(obj)));
+                let copies: Vec<(String, Value)> = state
+                    .globals
+                    .iter()
+                    .filter_map(|(k, v)| {
+                        let rest = k.strip_prefix(&from_key)?;
+                        (!rest.contains("::")).then(|| (format!("{to_key}{rest}"), v.clone()))
+                    })
+                    .collect();
+                state.globals.extend(copies);
+                Ok(val(""))
+            })
         }
         Builtin::Create => {
             let Some(name) = args.first().map(to_tcl_string) else {

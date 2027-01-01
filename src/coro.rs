@@ -59,6 +59,9 @@ struct Coro {
     park: Park,
     /// The commands `coroinject` left to run when the coroutine is resumed.
     injected: Vec<Vec<Value>>,
+    /// Whether `coroutine` was a command of the outermost script itself, where
+    /// the body's result code has nothing to be handed to ([`unexceptional`]).
+    exposed: bool,
 }
 
 /// The coroutines of one interpreter.
@@ -229,7 +232,7 @@ fn run(interp: &Shared, vm: &mut VM, id: u64, input: Input) -> Result<Value, Tcl
     });
     let output = match outcome {
         CoroutineResult::Return(result) => {
-            forget(interp, id);
+            let exposed = forget(interp, id);
             let stack = ManuallyDrop::into_inner(parked.body).into_stack();
             STACKS.with(|s| {
                 let mut spare = s.borrow_mut();
@@ -237,7 +240,10 @@ fn run(interp: &Shared, vm: &mut VM, id: u64, input: Input) -> Result<Value, Tcl
                     spare.push(stack);
                 }
             });
-            return result;
+            return match exposed {
+                true => unexceptional(result),
+                false => result,
+            };
         }
         CoroutineResult::Yield(output) => output,
     };
@@ -258,16 +264,44 @@ fn run(interp: &Shared, vm: &mut VM, id: u64, input: Input) -> Result<Value, Tcl
     }
 }
 
-/// Take the coroutine `id` and its command away from the interpreter.
-fn forget(interp: &Shared, id: u64) {
+/// `TEOV_Exception` (`generic/tclBasic.c`): what a command evaluated at the
+/// outermost level, where no loop or procedure is there to take its code, comes to.
+/// A `return` is over, and any other code is an error.
+fn unexceptional(result: Result<Value, TclError>) -> Result<Value, TclError> {
+    let e = match result {
+        Err(e) if e.visible_code() != crate::runtime::TCL_ERROR => e.descend(),
+        other => return other,
+    };
+    match e.visible_code() {
+        crate::runtime::TCL_OK => Ok(Value::Str(Arc::new(e.msg))),
+        crate::runtime::TCL_ERROR => Err(e),
+        code => {
+            let msg = match code {
+                crate::runtime::TCL_BREAK => "invoked \"break\" outside of a loop".to_string(),
+                crate::runtime::TCL_CONTINUE => {
+                    "invoked \"continue\" outside of a loop".to_string()
+                }
+                _ => format!("command returned bad code: {code}"),
+            };
+            Err(coded(msg, &format!("TCL UNEXPECTED_RESULT_CODE {code}")))
+        }
+    }
+}
+
+/// Take the coroutine `id` and its command away from the interpreter; the answer is
+/// [`Coro::exposed`].
+fn forget(interp: &Shared, id: u64) -> bool {
     let mut state = lock(interp);
-    let name = state.coros.all.remove(&id).and_then(|coro| coro.name);
-    if let Some(name) = name {
+    let Some(coro) = state.coros.all.remove(&id) else {
+        return false;
+    };
+    if let Some(name) = coro.name {
         if state.coros.by_name.get(&name) == Some(&id) {
             state.coros.by_name.remove(&name);
             state.ns.forget_command(&name);
         }
     }
+    coro.exposed
 }
 
 /// Delete the coroutine `id`: its stack unwinds without any handler of the
@@ -425,6 +459,7 @@ fn create(interp: &Shared, vm: &mut VM, here: &str, words: Vec<Value>) -> Result
                 name: Some(fqn),
                 park: Park::Running,
                 injected: Vec::new(),
+                exposed: crate::levels::outermost() && crate::errinfo::is_script_command(vm),
             },
         );
         match scoped {

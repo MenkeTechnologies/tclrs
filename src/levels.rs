@@ -96,6 +96,11 @@ pub(crate) fn serial() -> u64 {
     })
 }
 
+/// Whether the run in progress is the only one: the outermost script's.
+pub(crate) fn outermost() -> bool {
+    RUNS.with(|r| r.borrow().len() == 1)
+}
+
 /// A run in progress; dropping it takes the run off the stack.
 pub(crate) struct Entered(Shared);
 

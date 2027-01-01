@@ -775,6 +775,13 @@ fn logged_by_itself(vm: &VM, chunk: &Chunk, failing: usize) -> bool {
         && lookup(chunk).is_some_and(|map| map.nesting(failing).1 == 0)
 }
 
+/// Whether the command `vm` is running is written as one of the
+/// script's own: in no substitution and in no other command's body.
+pub(crate) fn is_script_command(vm: &VM) -> bool {
+    vm.frames.iter().all(|f| f.entry_ip.is_none())
+        && lookup(&vm.chunk).is_some_and(|map| map.nesting(vm.ip.saturating_sub(1)).0.len() == 1)
+}
+
 /// What a nested evaluation's outermost command was contained by, from the
 /// command that ran it: the line tclsh adds and the `-errorstack` element.
 fn unit_context(command: &str, line: usize) -> Ctx {
