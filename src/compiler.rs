@@ -43,6 +43,9 @@ pub(crate) const NS_MARK: char = '\u{4}';
 /// The same, for a name the frame a nested script runs in bound to a global: the
 /// list of the name and the variable it stands for.
 pub(crate) const BOUND_MARK: char = '\u{5}';
+/// What marks an entry that is a namespace with a command path: the namespace, then
+/// the built-in commands a command on the path is found ahead of.
+pub(crate) const PATH_MARK: char = '\u{7}';
 
 /// Extension opcode ids owned by this frontend.
 pub mod ext {
@@ -802,6 +805,10 @@ pub mod ext {
     pub const CORO_INFO: u16 = CORO_BASE + 5;
     /// One past the coroutine block.
     pub const CORO_END: u16 = CORO_BASE + BLOCK;
+    /// `interp` and `unknown` ([`crate::cmd_interp`]).
+    pub const INTERP_BASE: u16 = SUBSYSTEM_BASE + 15 * BLOCK;
+    /// One past the interp block.
+    pub const INTERP_END: u16 = INTERP_BASE + BLOCK;
 }
 
 /// Wide extension opcode ids, whose payload is a `usize` rather than a byte.
@@ -1519,12 +1526,17 @@ impl Compiler {
             .collect();
         let (facts, arrays): (ArrayNames, ArrayNames) = arrays
             .into_iter()
-            .partition(|name| name.starts_with([NS_MARK, BOUND_MARK]));
+            .partition(|name| name.starts_with([NS_MARK, BOUND_MARK, PATH_MARK]));
         let mut ns = crate::cmd_namespace::NsCtx::default();
         let mut top_aliases = crate::cmd_scope::Aliases::default();
         for fact in &facts {
             if let Some(name) = fact.strip_prefix(NS_MARK) {
                 ns.current = name.to_string();
+            } else if let Some(path) = fact.strip_prefix(PATH_MARK) {
+                let mut words = crate::list::split(path).unwrap_or_default().into_iter();
+                if let Some(name) = words.next() {
+                    ns.paths.insert(name, words.collect());
+                }
             } else if let Ok([name, key]) =
                 <[String; 2]>::try_from(crate::list::split(&fact[1..]).unwrap_or_default())
             {
@@ -2725,7 +2737,12 @@ impl Compiler {
         // handed to `rename` — is looked up then, ahead of anything this chunk
         // could bind it to.
         if let Some(key) = self.runtime_ns_key(name) {
-            return self.call_runtime(&key, args);
+            // Until the current namespace has it, a simple name is the global
+            // command's or one on the path.
+            return match key == self.ns_key(name) && !name.contains("::") {
+                true => self.call_runtime_scoped(name, args),
+                false => self.call_runtime(&key, args),
+            };
         }
         // A built-in command under the name `rename` gave it.
         let command = [self.ns.current.as_str(), "::"]
@@ -2743,6 +2760,11 @@ impl Compiler {
         // calls `::n::string`.
         if self.ns_shadows(name) {
             return crate::cmd_namespace::call(self, name, args);
+        }
+        // And one of the namespaces on its path, which only the running script
+        // can say holds the command, comes before the global one too.
+        if self.path_may_hold(name) {
+            return self.call_runtime_scoped(name, args);
         }
         self.dispatch_named(name, args)
     }
@@ -2829,6 +2851,7 @@ impl Compiler {
             // every other builtin.
             "binary" => crate::cmd_binary::compile(self, args),
             "tcl::prefix" => crate::cmd_prefix::compile(self, args),
+            "interp" | "unknown" => crate::cmd_interp::compile(self, name, args),
             // The `expr` operators as commands, under either spelling of
             // their namespace. Claimed here, ahead of the namespace block,
             // because tclsh registers them as commands of `::tcl::mathop`

@@ -296,7 +296,7 @@ fn unsupported_constructs_are_refused() {
         //
         // `interp` is chosen because a second interpreter is not on any current
         // branch: `tclrs::Interp` is created by the host, never by a script.
-        ("interp create i", "invalid command name \"interp\""),
+        ("interp create i", "\"interp create\" is not supported yet"),
         // `uplevel` exists now, and used to refuse a level it could not reach —
         // `proc outer {} {inner}` / `proc inner {} {uplevel 1 {set x 1}}` was
         // `"uplevel" to level 1 is not supported` here. It became an answer when

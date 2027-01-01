@@ -24,6 +24,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const PROGRAMS: &[&str] = &[
+    // ── `namespace path` and `namespace unknown`, once refused here ──
+    "namespace eval bar {proc f {} {return barf}}\nnamespace eval foo {namespace path ::bar}\nputs [namespace eval foo {f}][namespace eval foo {namespace path}]",
+    "proc x args {return \"x $args\"}\nnamespace eval foo {namespace unknown x}\nputs [namespace eval foo {nosuch 1}][namespace eval foo {namespace unknown}]",
     // ── `namespace upvar`, lowered as `upvar #0` to the qualified name ──
     "namespace eval ::a {variable v 1}\nnamespace eval foo {namespace upvar ::a v v; incr v}\nputs $::a::v",
     // ── a computed `namespace eval` name or body, run as a list ──
@@ -253,14 +256,6 @@ fn constructs_that_cannot_be_resolved_while_compiling_are_refused() {
         // A computed `namespace eval` name or body at a script's top level
         // runs the command as a list, and is compared in `PROGRAMS`. Inside a
         // procedure it is still refused, by the entry at the bottom.
-        (
-            "namespace eval foo {namespace path ::bar}",
-            "\"namespace path\"",
-        ),
-        (
-            "namespace eval foo {namespace unknown x}",
-            "\"namespace unknown\"",
-        ),
         // `namespace upvar` with its names written out is lowered as `upvar #0`
         // and compared in `PROGRAMS`; a computed namespace is still refused.
         (

@@ -386,7 +386,13 @@ impl Compiler {
     /// Not the same table `crate::procs::slot_names_of` builds: that one is the
     /// *projection* an `eval` inside the body runs against, and a slot holding a
     /// descriptor has no value to project.
-    pub(crate) fn publish_slot_names(&mut self, scope: &Scope, entry: usize, end: usize) {
+    pub(crate) fn publish_slot_names(
+        &mut self,
+        scope: &Scope,
+        declared: Vec<(String, String)>,
+        entry: usize,
+        end: usize,
+    ) {
         let mut names: Vec<(String, u16)> = scope
             .locals
             .iter()
@@ -394,7 +400,6 @@ impl Compiler {
             .map(|(name, slot)| (name.clone(), *slot))
             .collect();
         names.sort_by_key(|(_, slot)| *slot);
-        let declared = self.bound_names(scope);
         for (_, key) in &declared {
             // In the chunk's names, so that two bodies alike but for what they
             // bind are told apart by the identity this table is keyed by.
@@ -1135,7 +1140,7 @@ pub(crate) fn dynamic_link(
 pub(crate) fn running_declared(vm: &VM) -> String {
     let bound = crate::runtime::levels(vm)
         .first()
-        .and_then(|&frame| frame_slots(vm, frame))
+        .and_then(|&up| frame_slots(vm, vm.frames.len().checked_sub(up + 1)?))
         .map(|body| body.declared.clone().into_iter().collect::<Vec<_>>())
         .unwrap_or_default();
     crate::levels::encode_declared(&bound)

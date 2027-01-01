@@ -365,9 +365,15 @@ pub(crate) fn call_op(interp: &Shared, vm: &mut VM, argc: u8) -> Result<(), TclE
     {
         let scoped = format!("{ns}::{name}");
         if let Some(p) = defined_proc(interp, &scoped) {
-            return dispatch(interp, vm, name, args, line, Some(p));
+            return dispatch(interp, vm, name, args, line, Some(p), ns.into());
         }
     }
+    // A namespace on the path of the one the call was written in.
+    let found = through_path(interp, ns.as_deref(), name);
+    if let Some(p) = found.as_deref().and_then(|fqn| defined_proc(interp, fqn)) {
+        return dispatch(interp, vm, name, args, line, Some(p), ns.as_deref());
+    }
+    let name = found.as_deref().unwrap_or(name);
     let defined = defined_proc(interp, name);
     if defined.is_none() {
         // An object's errors are raised while it runs, so like every other
@@ -385,7 +391,7 @@ pub(crate) fn call_op(interp: &Shared, vm: &mut VM, argc: u8) -> Result<(), TclE
             return as_script(interp, vm, &words, Some(&declared));
         }
     }
-    dispatch(interp, vm, name, args, line, defined)
+    dispatch(interp, vm, name, args, line, defined, ns.as_deref())
 }
 
 /// The value of the procedure `p` called with `actuals` — one value per formal
@@ -409,10 +415,27 @@ pub(crate) fn call_words_sync(
     words: &[Value],
     ns: Option<&str>,
 ) -> Result<Value, TclError> {
+    call_sync(interp, vm, words, ns, None)
+}
+
+/// [`call_words_sync`], a built-in command running against the frame `vm`'s running
+/// command stands in where `declared` gives that frame's declarations.
+pub(crate) fn call_sync(
+    interp: &Shared,
+    vm: &mut VM,
+    words: &[Value],
+    ns: Option<&str>,
+    declared: Option<&str>,
+) -> Result<Value, TclError> {
     let Some((first, args)) = words.split_first() else {
         return Ok(Value::Str(Arc::new(String::new())));
     };
-    let name = to_tcl_string(first);
+    let mut name = to_tcl_string(first);
+    let mut words = words.to_vec();
+    if let Some(found) = through_path(interp, ns, &name) {
+        words[0] = Value::Str(Arc::new(found.clone()));
+        name = found;
+    }
     if let Some(outcome) = object_command(interp, vm, &name, ns, args) {
         return outcome;
     }
@@ -425,13 +448,13 @@ pub(crate) fn call_words_sync(
             })
         }
         None if reaches_builtin(interp, ns, &name) => {
-            as_script(interp, vm, words, None)?;
+            as_script(interp, vm, &words, declared)?;
             Ok(vm.pop())
         }
-        None => {
-            foreign(interp, vm, &name, args).map_err(TclError::plain)?;
-            Ok(vm.pop())
-        }
+        None => match foreign(interp, vm, &name, args) {
+            Ok(()) => Ok(vm.pop()),
+            Err(e) => unknown(interp, vm, ns, &name, args, e),
+        },
     }
 }
 
@@ -445,7 +468,46 @@ fn object_command(
     args: &[Value],
 ) -> Option<Result<Value, TclError>> {
     crate::coro::try_resume(interp, vm, name, ns, args)
+        .or_else(|| crate::cmd_interp::try_alias(interp, vm, name, ns, args))
         .or_else(|| crate::oo::try_dispatch(interp, vm, name, ns, args))
+}
+
+/// The command of a namespace on `ns`'s path that `name` reaches.
+fn through_path(interp: &Shared, ns: Option<&str>, name: &str) -> Option<String> {
+    let state = interp.lock().expect("interpreter lock");
+    state.ns.on_path(ns.unwrap_or("::"), name)
+}
+
+/// Hand the call `name args`, which failed with `e`, to the `unknown` handler of
+/// the namespace `ns` it was written in when it failed for want of a command
+/// (`TEOV_NotFound`, `generic/tclBasic.c`).
+fn unknown(
+    interp: &Shared,
+    vm: &mut VM,
+    ns: Option<&str>,
+    name: &str,
+    args: &[Value],
+    e: TclError,
+) -> Result<Value, TclError> {
+    if e.msg != format!("invalid command name \"{name}\"") {
+        return Err(e);
+    }
+    let handler = {
+        let state = interp.lock().expect("interpreter lock");
+        state.ns.unknown_handler(ns.unwrap_or("::"))
+    };
+    let Some(handler) = handler else {
+        return Err(e);
+    };
+    let text = |s: String| Value::Str(Arc::new(s));
+    let words: Vec<Value> = handler
+        .into_iter()
+        .chain([name.to_string()])
+        .map(text)
+        .chain(args.iter().cloned())
+        .collect();
+    let declared = crate::cmd_scope::running_declared(vm);
+    call_sync(interp, vm, &words, ns, Some(&declared))
 }
 
 /// Evaluate the command `words` spells where `vm`'s running command stands, its
@@ -487,7 +549,7 @@ pub(crate) fn invoke(
     line: usize,
 ) -> Result<(), TclError> {
     let defined = defined_proc(interp, name);
-    dispatch(interp, vm, name, args, line, defined)
+    dispatch(interp, vm, name, args, line, defined, None)
 }
 
 /// Whether `name`, written in namespace `ns`, reaches a built-in command: by the
@@ -562,7 +624,8 @@ fn located(vm: &VM, line: usize) -> Option<usize> {
 
 /// The half of [`invoke`] after the lookup, so that a caller which has already
 /// looked the name up — [`expand_call_op`], which needs to know whether it missed
-/// before it decides what else the name could be — does not look it up twice.
+/// before it decides what else the name could be — does not look it up twice. `ns`
+/// is the namespace the call was written in, when that is not the global one.
 fn dispatch(
     interp: &Shared,
     vm: &mut VM,
@@ -570,6 +633,7 @@ fn dispatch(
     args: &[Value],
     line: usize,
     defined: Option<RuntimeProc>,
+    ns: Option<&str>,
 ) -> Result<(), TclError> {
     let at = located(vm, line);
     let here = move |msg: String| TclError {
@@ -607,7 +671,12 @@ fn dispatch(
                 vm.push(outcome?);
                 return Ok(());
             }
-            foreign(interp, vm, name, args).map_err(here)
+            let value = match foreign(interp, vm, name, args) {
+                Ok(()) => return Ok(()),
+                Err(e) => unknown(interp, vm, ns, name, args, TclError { line: at, ..e })?,
+            };
+            vm.push(value);
+            Ok(())
         }
     }
 }
@@ -722,13 +791,13 @@ fn enter_elsewhere(
 /// Without the `tk` feature there is no second table to consult, and the answer
 /// is the `invalid command name` the compiler used to defer — same wording,
 /// same line.
-fn foreign(interp: &Shared, vm: &mut VM, name: &str, args: &[Value]) -> Result<(), String> {
+fn foreign(interp: &Shared, vm: &mut VM, name: &str, args: &[Value]) -> Result<(), TclError> {
     // A bare operator `namespace import ::tcl::mathop::*` brought in, reached
     // by a computed name: `set op +; $op 1 2`. The registry maps it to the
     // builtin, which is run on the arguments as they are; a `wrong # args`
     // names the operator as the script wrote it, as `Tcl_WrongNumArgs` does.
     if let Some(origin) = crate::cmd_namespace::imported_builtin(interp, name) {
-        let value = crate::cmd_mathop::call(vm, name, &origin, args)?;
+        let value = crate::cmd_mathop::call(vm, name, &origin, args).map_err(TclError::plain)?;
         vm.push(value);
         return Ok(());
     }
@@ -736,18 +805,25 @@ fn foreign(interp: &Shared, vm: &mut VM, name: &str, args: &[Value]) -> Result<(
     let target = {
         let state = interp.lock().expect("interpreter lock");
         let text: Vec<String> = args.iter().map(to_tcl_string).collect();
-        crate::cmd_namespace::ensemble_call(&state.ns, name, &text)?
+        crate::cmd_namespace::ensemble_call(&state.ns, name, &text).map_err(TclError::plain)?
     };
-    if let Some(words) = target {
+    if let Some((sub, words)) = target {
         let words: Vec<Value> = words.into_iter().map(|w| Value::Str(Arc::new(w))).collect();
         let callee = to_tcl_string(&words[0]);
         let defined = defined_proc(interp, &callee);
+        let prefix: Vec<String> = words[..words.len() + 1 - args.len()]
+            .iter()
+            .map(to_tcl_string)
+            .collect();
         let outcome = if defined.is_none() && reaches_builtin(interp, None, &callee) {
-            as_script(interp, vm, &words, None)
+            // Its variables are those of the frame the ensemble was called in.
+            let declared = crate::cmd_scope::running_declared(vm);
+            as_script(interp, vm, &words, Some(&declared))
         } else {
-            dispatch(interp, vm, &callee, &words[1..], 0, defined)
+            dispatch(interp, vm, &callee, &words[1..], 0, defined, None)
         };
-        return outcome.map_err(|e| e.msg);
+        let called = format!("{name} {sub}");
+        return outcome.map_err(|e| e.usage_of(&prefix, &called));
     }
     #[cfg(feature = "tk")]
     {
@@ -763,7 +839,7 @@ fn foreign(interp: &Shared, vm: &mut VM, name: &str, args: &[Value]) -> Result<(
         // from inside Tk while this call is on the stack. Without them a
         // callback cannot see a variable the script set, and what the callback
         // sets never reaches the script.
-        crate::runtime::sync_out(interp, vm)?;
+        crate::runtime::sync_out(interp, vm).map_err(TclError::plain)?;
         crate::runtime::flush_globals(vm, interp);
         let outcome = crate::tk::dispatch::invoke(name, args);
         // Even a command that failed may have written a variable before it
@@ -771,13 +847,15 @@ fn foreign(interp: &Shared, vm: &mut VM, name: &str, args: &[Value]) -> Result<(
         // the interpreter's values back up is not on the success path only.
         crate::runtime::reseed_globals(vm, interp);
         crate::runtime::sync_in(interp, vm);
-        vm.push(Value::Str(std::sync::Arc::new(outcome?)));
+        vm.push(Value::Str(std::sync::Arc::new(
+            outcome.map_err(TclError::plain)?,
+        )));
         Ok(())
     }
     #[cfg(not(feature = "tk"))]
     {
         let _ = (interp, vm, args);
-        Err(format!("invalid command name \"{name}\""))
+        Err(TclError::plain(format!("invalid command name \"{name}\"")))
     }
 }
 
@@ -838,7 +916,7 @@ pub(crate) fn expand_call_op(interp: &Shared, vm: &mut VM, argc: u8) -> Result<(
         opts: Vec::new(),
     };
     let words = splice(&values[2..]).map_err(here)?;
-    let Some((first, args)) = words.split_first() else {
+    let Some(first) = words.first() else {
         vm.push(Value::Str(Arc::new(String::new())));
         return Ok(());
     };
@@ -848,8 +926,22 @@ pub(crate) fn expand_call_op(interp: &Shared, vm: &mut VM, argc: u8) -> Result<(
         .as_deref()
         .filter(|_| !name.starts_with("::"))
         .map(|ns| crate::cmd_namespace::resolve(ns, &name))
-        .filter(|scoped| defined_proc(interp, scoped).is_some())
-        .unwrap_or_else(|| name.clone());
+        .filter(|scoped| defined_proc(interp, scoped).is_some());
+    // Then in the namespaces on that one's path.
+    let found = match scoped {
+        None => through_path(interp, ns.as_deref(), &name),
+        Some(_) => None,
+    };
+    let (mut words, mut name) = (words, name);
+    if let Some(fqn) = found
+        .as_deref()
+        .filter(|fqn| defined_proc(interp, fqn).is_none())
+    {
+        name = fqn.to_string();
+        words[0] = Value::Str(Arc::new(name.clone()));
+    }
+    let args = &words[1..];
+    let scoped = scoped.or(found).unwrap_or_else(|| name.clone());
     // An execution trace on the command makes the call synchronous: the callee
     // runs to its end here, and `leave` is told what it did.
     let enters = crate::cmd_trace::execution_scripts(interp, &scoped, "enter");
@@ -865,7 +957,7 @@ pub(crate) fn expand_call_op(interp: &Shared, vm: &mut VM, argc: u8) -> Result<(
                 as_script(interp, vm, &words, Some(&declared))
                     .map_err(|e| TclError { line: at, ..e })
             }
-            None => dispatch(interp, vm, &name, args, line, None),
+            None => dispatch(interp, vm, &name, args, line, None, ns.as_deref()),
         };
         let (code, result) = match &outcome {
             Ok(()) => (
@@ -900,7 +992,7 @@ pub(crate) fn expand_call_op(interp: &Shared, vm: &mut VM, argc: u8) -> Result<(
             return Ok(());
         }
     }
-    dispatch(interp, vm, &name, args, line, defined)
+    dispatch(interp, vm, &name, args, line, defined, ns.as_deref())
 }
 
 /// Splice the `(flag, value)` pairs [`ext::EXPAND_CALL`] carries into one
@@ -1106,6 +1198,9 @@ impl Compiler {
         // when the question starts from the instruction pointer instead: `upvar`
         // has an absolute Tcl level and no `Op::Call` of its own to read an entry
         // point from. See [`crate::cmd_scope`].
+        // What its names are bound to is asked while it is still the scope the
+        // names resolve in: `global x` in a namespace's procedure is `::x`.
+        let declared = self.scope.as_ref().map(|scope| self.bound_names(scope));
         let body_scope = std::mem::replace(&mut self.scope, outer_scope);
         self.top_level = outer_top;
         compiled?;
@@ -1114,7 +1209,7 @@ impl Compiler {
         self.b.patch_jump(skip, after);
         if let Some(scope) = body_scope {
             self.b.set_sub_slot_names(entry, slot_names_of(&scope));
-            self.publish_slot_names(&scope, entry, after);
+            self.publish_slot_names(&scope, declared.unwrap_or_default(), entry, after);
             self.note_namespace(entry, after);
         }
         if at_top {
@@ -1553,7 +1648,11 @@ pub(crate) fn tailcall_op(
         true => None,
         false => defined_proc(interp, &crate::cmd_namespace::resolve(&ns, &name)),
     };
-    let defined = scoped.or_else(|| defined_proc(interp, &name));
+    let found = match scoped {
+        None => through_path(interp, Some(&ns), &name),
+        Some(_) => None,
+    };
+    let defined = scoped.or_else(|| defined_proc(interp, found.as_deref().unwrap_or(&name)));
     let mut declared = Some(declared.as_str());
     if replace && vm.frames.last().is_some_and(|f| f.entry_ip.is_some()) {
         let frame = vm.frames.pop().expect("an activation frame");
@@ -1572,5 +1671,5 @@ pub(crate) fn tailcall_op(
     if defined.is_none() && reaches_builtin(interp, Some(&ns), &name) {
         return as_script(interp, vm, words, declared);
     }
-    dispatch(interp, vm, &name, args, 0, defined)
+    dispatch(interp, vm, &name, args, 0, defined, Some(&ns))
 }

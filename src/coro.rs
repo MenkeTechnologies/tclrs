@@ -312,10 +312,13 @@ pub(crate) fn reap(interp: &Shared) {
     }
 }
 
-/// Delete the coroutine whose command is `fqn`, which something else is about to
-/// take the name of.
+/// Delete the coroutine or the alias whose command is `fqn`, which something else
+/// is about to take the name of.
 pub(crate) fn displace(interp: &Shared, fqn: &str) {
-    let id = lock(interp).coros.by_name.remove(fqn);
+    let mut state = lock(interp);
+    state.interp_aliases.forget(fqn);
+    let id = state.coros.by_name.remove(fqn);
+    drop(state);
     if let Some(id) = id {
         delete(interp, id);
     }
@@ -629,7 +632,7 @@ impl Compiler {
     }
 }
 
-/// Collect the names the script's `coroutine` commands create, wherever they are
+/// Collect the names the script's `coroutine` and `interp alias` commands create, wherever they are
 /// written out: a procedure of the same name is replaced when one runs, so calls
 /// to it are decided then.
 pub(crate) fn prescan(
@@ -637,11 +640,12 @@ pub(crate) fn prescan(
     script: &crate::parser::Script,
 ) {
     for cmd in &script.commands {
-        if cmd.words.first().and_then(Word::as_literal) == Some("coroutine") {
-            if let Some(name) = cmd.words.get(1).and_then(Word::as_literal) {
-                names.insert(name.to_string());
-            }
-        }
+        let created = match cmd.words.first().and_then(Word::as_literal) {
+            Some("coroutine") => cmd.words.get(1).and_then(Word::as_literal),
+            Some(name) => crate::cmd_interp::alias_named(name, &cmd.words[1..]),
+            None => None,
+        };
+        names.extend(created.map(str::to_string));
         for word in &cmd.words {
             for part in &word.parts {
                 if let crate::parser::Part::Script(nested) = part {

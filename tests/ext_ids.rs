@@ -193,6 +193,14 @@ fn blocks() -> Vec<Block> {
             ],
         ),
         (
+            "INTERP",
+            ext::INTERP_BASE,
+            vec![
+                ("INTERP", tclrs::cmd_interp::ext::INTERP),
+                ("UNKNOWN", tclrs::cmd_interp::ext::UNKNOWN),
+            ],
+        ),
+        (
             "MATHOP",
             tclrs::cmd_mathop::ext::BASE,
             vec![("MATHOP_APPLY", tclrs::cmd_mathop::ext::APPLY)],

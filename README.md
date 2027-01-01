@@ -750,8 +750,7 @@ fills in as it runs, so they answer for what the script actually created.
 
 Because the resolution happens while compiling, a namespace this compiler cannot
 read is refused rather than guessed at: `namespace eval $n {…}` or a computed
-body inside a procedure, and `namespace path` / `unknown` / `upvar`, which would
-change a resolution after it was made. At a script's top level a computed name
+body inside a procedure, or a computed `namespace upvar`. At a script's top level a computed name
 or body is not refused: the command runs as the list its words make, where every
 word is written out.
 
@@ -931,7 +930,7 @@ value does. [`BUGS.md`](BUGS.md) is the ledger.
 | `format %a` / `%A`; any other letter is `bad field specifier "n"` instead. These are the one conversion Tcl does not perform: it builds the C spec and calls the platform `snprintf` (`generic/tclStringObj.c:2547`), so the answer is the C library's and the libraries this crate builds against do not agree — [see BUGS.md](BUGS.md) | `the "%a" conversion is not supported: tclsh hands it to the platform C library …` |
 | `regexp -about`. The group count is easy; the flag list is the reference engine's own compile-time telemetry (`REG_UUNPORT`, `REG_UNONPOSIX`, …), which a different engine can only guess at — and the result is one list, so half of it right and half of it guessed is a wrong list | `regexp -about is not supported yet: its second element is the reference engine's own compile-time telemetry …` |
 | A computed `namespace eval` name or body inside a procedure, or a computed `namespace import` pattern | `a computed "namespace eval" name is not supported yet: this frontend resolves namespaces while compiling, so the name has to be written out` |
-| `namespace path`, `namespace unknown`; a computed `namespace upvar` namespace or variable | `"namespace path" is not supported yet: this frontend resolves namespaces while compiling, so the name has to be written out` |
+| A computed `namespace upvar` namespace or variable | `a computed "namespace upvar" namespace is not supported yet: this frontend resolves namespaces while compiling, so the name has to be written out` |
 | An ensemble with `-parameters` or `-unknown`; `variable` naming a qualified name inside a procedure | `bad variable name "a::b": can't create a local variable with a namespace separator` |
 | `source -encoding` for anything but UTF-8 | `"source -encoding" is only supported for utf-8: this frontend reads a script as UTF-8` |
 | `namespace eval` inside a procedure body, where an unqualified name in its body would take a frame slot rather than the namespace's variable | `"namespace eval" inside a procedure is not supported yet: an unqualified name in its body would take a frame slot rather than the namespace's variable` |

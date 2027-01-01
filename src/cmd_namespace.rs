@@ -248,6 +248,9 @@ pub struct NsCtx {
     /// What `namespace import` brought in: the local name of the imported
     /// command, as a variable-map key, and the key of the command it stands for.
     pub imports: HashMap<String, String>,
+    /// The namespaces that have, or may by now have, a command path: each with
+    /// the built-in commands a command on it is found ahead of.
+    pub paths: HashMap<String, BTreeSet<String>>,
 }
 
 /// Which command declared a name inside a procedure body, and where it points.
@@ -267,6 +270,7 @@ impl Default for NsCtx {
             renames: BTreeSet::new(),
             exports: HashMap::new(),
             imports: HashMap::new(),
+            paths: HashMap::new(),
         }
     }
 }
@@ -404,7 +408,15 @@ pub struct Registry {
     /// Built-in commands `rename` moved: the new name, fully qualified, and the
     /// command it reaches.
     pub(crate) builtin_aliases: BTreeMap<String, String>,
+    /// `namespace path`: the namespaces a command written in one is looked for in
+    /// after it and before the global namespace.
+    paths: BTreeMap<String, Vec<String>>,
+    /// `namespace unknown`: the command prefixes set, by namespace.
+    unknown: BTreeMap<String, String>,
 }
+
+/// The handler the global namespace has until a script sets another.
+const UNKNOWN: &str = "::unknown";
 
 /// The namespace tclsh keeps the `expr` operators in as commands
 /// (`crate::cmd_mathop`).
@@ -545,6 +557,67 @@ impl Registry {
         }
         self.exports.remove(fqn);
         self.ensembles.retain(|_, e| e.ns != fqn);
+        self.unlink(|ns| ns == fqn || ns.starts_with(&prefix));
+    }
+
+    /// Whether a command is called `fqn`, a built-in one included.
+    fn holds(&self, fqn: &str) -> bool {
+        self.commands.contains_key(fqn)
+            || (!self.gone.contains(fqn)
+                && (crate::names::global_command(fqn).is_some()
+                    || matches!(fqn, "::oo::define" | "::oo::objdefine" | "::oo::copy")))
+    }
+
+    /// The command of a namespace on `here`'s path that `name`, written in `here`,
+    /// reaches: `here` itself holds none of the name. `Tcl_FindCommand`'s
+    /// `commandPathArray` loop.
+    pub(crate) fn on_path(&self, here: &str, name: &str) -> Option<String> {
+        let path = self.paths.get(here)?;
+        if name.starts_with("::") || self.holds(&resolve(here, name)) {
+            return None;
+        }
+        path.iter()
+            .map(|ns| resolve(ns, name))
+            .find(|fqn| self.holds(fqn))
+    }
+
+    /// What the compiler is told of the command paths: for each namespace with
+    /// one, its name and the built-in commands it finds another command ahead of.
+    pub(crate) fn path_facts(&self) -> impl Iterator<Item = String> + '_ {
+        self.paths.iter().map(|(ns, path)| {
+            let mut fact = vec![ns.clone()];
+            fact.extend(
+                path.iter()
+                    .filter(|on| *on != "::")
+                    .flat_map(|on| self.commands_in(on))
+                    .map(|fqn| tail(&fqn).to_string())
+                    .filter(|name| crate::names::is_command(name)),
+            );
+            crate::list::join(&fact)
+        })
+    }
+
+    /// The command prefix that is handed a call no command answers to, written in
+    /// `here`: the namespace's own, or the global one's. `None` while that is
+    /// the library's, which only reports the failure.
+    pub(crate) fn unknown_handler(&self, here: &str) -> Option<Vec<String>> {
+        let prefix = [here, "::"]
+            .iter()
+            .find_map(|ns| self.unknown.get(*ns))
+            .map_or(UNKNOWN, String::as_str);
+        let words = crate::list::split(prefix).ok()?;
+        let found = which_command(self, here, words.first()?)?;
+        let library = found == UNKNOWN && self.builtin_at(&found).is_some();
+        (!library).then_some(words)
+    }
+
+    /// Forget what was set for the namespace `fqn` and take it off every path.
+    fn unlink(&mut self, gone: impl Fn(&str) -> bool) {
+        self.unknown.retain(|ns, _| !gone(ns));
+        self.paths.retain(|ns, _| !gone(ns));
+        for path in self.paths.values_mut() {
+            path.retain(|ns| !gone(ns));
+        }
     }
 
     /// Every command the registry holds and `rename` or `namespace delete` has not
@@ -552,7 +625,8 @@ impl Registry {
     fn live_commands(&self) -> impl Iterator<Item = &String> {
         self.commands
             .keys()
-            .filter(|name| !self.gone.contains(*name))
+            // A lambda is compiled as a procedure no name reaches.
+            .filter(|name| !self.gone.contains(*name) && !name.contains('\0'))
     }
 
     /// Every command `ns` holds that an import can name, fully qualified: the
@@ -731,9 +805,15 @@ impl Compiler {
                 "namespace inscope name arg ?arg...?",
             ),
             "upvar" => self.ns_upvar(rest),
-            // These two change how a *later* name resolves, which this
-            // frontend decided while compiling. Nothing here could honour them.
-            "path" | "unknown" => Err(refuse_dynamic(self, &format!("\"namespace {sub}\""))),
+            "path" => {
+                // The calls lowered from here on are looked for along it.
+                if !rest.is_empty() {
+                    let here = self.ns.current.clone();
+                    self.ns.paths.entry(here).or_default();
+                }
+                self.ns_runtime(sub, rest, 0..=1, "namespace path ?pathList?")
+            }
+            "unknown" => self.ns_runtime(sub, rest, 0..=1, "namespace unknown ?script?"),
             _ => unreachable!("every subcommand above is one of SUBCOMMANDS"),
         }
     }
@@ -1311,9 +1391,14 @@ impl Compiler {
     /// The key of the run-time procedure `name` reaches from the namespace being
     /// compiled, when a `proc` outside the script's top level defines it.
     pub(crate) fn runtime_ns_key(&self, name: &str) -> Option<String> {
-        let scoped = store_key(&resolve(&self.ns.current, name)).to_string();
+        let scoped = self.ns_key(name);
         let target = self.ns.imports.get(&scoped).cloned().unwrap_or(scoped);
         self.runtime.contains(&target).then_some(target)
+    }
+
+    /// The key of the command `name` is in the current namespace.
+    pub(crate) fn ns_key(&self, name: &str) -> String {
+        store_key(&resolve(&self.ns.current, name)).to_string()
     }
 
     /// Whether an unqualified `name` written outside the global namespace
@@ -1327,6 +1412,24 @@ impl Compiler {
         self.ns.imports.contains_key(&scoped)
             || self.procs.contains_key(&scoped)
             || self.runtime.contains(&scoped)
+    }
+
+    /// Whether an unqualified `name` no command of the current namespace has may be
+    /// one of a namespace on its path's, which then wins over a global command. A
+    /// built-in command is taken for the global one unless a path is known to
+    /// have another: the calls a path does not touch keep their lowering.
+    pub(crate) fn path_may_hold(&self, name: &str) -> bool {
+        if self.ns.at_global() || name.contains("::") {
+            return false;
+        }
+        self.ns.paths.get(&self.ns.current).is_some_and(|ahead| {
+            !crate::names::is_command(name)
+                || ahead.contains(name)
+                || self
+                    .procs
+                    .keys()
+                    .any(|key| key.contains("::") && tail(key) == name)
+        })
     }
 
     /// Whether this module claims the command name `name`, and under what
@@ -1597,12 +1700,21 @@ impl Registry {
 /// are; anything else answers the bare names of `here` and — for `commands` —
 /// of the global namespace, the two places a command name resolves.
 pub(crate) fn visible_commands(
-    reg: &Registry,
+    state: &crate::runtime::State,
     here: &str,
     builtins: bool,
     qualified: bool,
 ) -> Vec<String> {
+    let reg = &state.ns;
     let mut fqns: Vec<String> = reg.live_commands().cloned().collect();
+    if !builtins {
+        // An object, a coroutine, an ensemble and an alias are commands and no
+        // procedures; an import is what it was imported from.
+        fqns.retain(|fqn| {
+            let origin = reg.commands.get(fqn).map_or(fqn, |entry| &entry.origin);
+            state.commands.contains_key(store_key(origin))
+        });
+    }
     if builtins {
         fqns.extend(
             crate::names::commands()
@@ -1740,6 +1852,13 @@ fn run(
             old = resolve("::", &args[0]);
         }
         let done = rename(&mut state, here, args)?;
+        if new.is_empty() {
+            state.interp_aliases.forget(&old);
+        } else {
+            let moved = resolve(here, &new);
+            state.interp_aliases.renamed(&old, &moved);
+            crate::cmd_interp::prevent_loop(&state, &moved, &new)?;
+        }
         let op = if new.is_empty() { "delete" } else { "rename" };
         let new = if new.is_empty() {
             new
@@ -1839,7 +1958,10 @@ fn run(
                 }
                 reg.exports.remove(&fqn);
                 reg.ensembles.retain(|_, e| e.ns != fqn);
+                reg.unlink(|ns| ns == fqn || ns.starts_with(&prefix));
             }
+            let state = &mut *state;
+            state.interp_aliases.keep_commands_of(&state.ns);
             Ok(String::new())
         }
         "code" => {
@@ -2024,6 +2146,42 @@ fn run(
                 .map(|e| e.origin.clone())
                 .unwrap_or(found))
         }
+        "path" => {
+            let Some(list) = args.first() else {
+                let path = reg.paths.get(here).map(Vec::as_slice).unwrap_or_default();
+                return Ok(crate::list::join(path));
+            };
+            let mut path = Vec::new();
+            for written in crate::list::split(list).map_err(TclError::plain)? {
+                let found = [here, "::"]
+                    .iter()
+                    .map(|from| resolve(from, &written))
+                    .find(|ns| reg.exists(ns))
+                    .ok_or_else(|| namespace_not_found(&written, here))?;
+                path.push(found);
+            }
+            reg.paths.insert(here.to_string(), path);
+            Ok(String::new())
+        }
+        "unknown" => {
+            let Some(handler) = args.first() else {
+                let unset = if here == "::" { UNKNOWN } else { "" };
+                return Ok(reg
+                    .unknown
+                    .get(here)
+                    .map_or(unset, String::as_str)
+                    .to_string());
+            };
+            if crate::list::split(handler)
+                .map_err(TclError::plain)?
+                .is_empty()
+            {
+                reg.unknown.remove(here);
+            } else {
+                reg.unknown.insert(here.to_string(), handler.clone());
+            }
+            Ok(handler.clone())
+        }
         "ensemble" => ensemble(reg, here, args),
         other => Err(TclError::plain(bad_subcommand(other))),
     }
@@ -2114,6 +2272,9 @@ pub(crate) fn which_command(reg: &Registry, here: &str, name: &str) -> Option<St
     let scoped = resolve(here, name);
     if reg.commands.contains_key(&scoped) {
         return Some(scoped);
+    }
+    if let Some(found) = reg.on_path(here, name) {
+        return Some(found);
     }
     if !name.starts_with("::") {
         let global = resolve("::", name);
@@ -2298,7 +2459,7 @@ pub(crate) fn ensemble_call(
     reg: &Registry,
     name: &str,
     args: &[String],
-) -> Result<Option<Vec<String>>, String> {
+) -> Result<Option<(String, Vec<String>)>, String> {
     let Some(e) = reg.ensembles.get(&resolve("::", name)) else {
         return Ok(None);
     };
@@ -2369,7 +2530,7 @@ pub(crate) fn ensemble_call(
         target[0] = tail(&target[0]).to_string();
     }
     target.extend(rest.iter().cloned());
-    Ok(Some(target))
+    Ok(Some((chosen, target)))
 }
 
 /// `Tcl_GetIndexFromObj(… "option" …)` over an ensemble's option names, unique

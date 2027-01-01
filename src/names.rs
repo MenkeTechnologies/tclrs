@@ -41,6 +41,7 @@ const TABLES: &[&[&str]] = &[
     crate::cmd_process::COMMANDS,
     crate::cmd_trace::COMMANDS,
     crate::cmd_prefix::COMMANDS,
+    crate::cmd_interp::COMMANDS,
     crate::cmd_mathop::COMMANDS,
 ];
 
@@ -306,6 +307,11 @@ pub const CORPUS: &[Entry] = &[
         name: "info",
         synopsis: "info subcommand ?arg ...?",
         summary: "Interpreter introspection. Variables, procedure signatures and bodies, command names, the call frame's level and its locals, the math functions, whether text is a complete command, and the versions; the subcommands naming machinery this frontend has none of — `cmdcount`, `cmdtype`, `loaded` — are refused by name rather than mis-answered.",
+    },
+    Entry {
+        name: "interp",
+        synopsis: "interp cmd ?arg ...?",
+        summary: "Make, query and delete command aliases in this interpreter, and evaluate in it by the path `{}`. There are no child interpreters, so the subcommands that make or need one are refused when they run.",
     },
     Entry {
         name: "join",
@@ -679,6 +685,11 @@ pub const CORPUS: &[Entry] = &[
         name: "try",
         synopsis: "try body ?handler ...? ?finally script?",
         summary: "Run the body; the first `on code varList script` or `trap pattern varList script` handler that fits its outcome runs as the command's value, and a `finally` script runs however it ended. An outcome no handler takes leaves unchanged.",
+    },
+    Entry {
+        name: "unknown",
+        synopsis: "unknown cmdName ?arg ...?",
+        summary: "What a call no command answers to becomes. The library's own, which this is, reports the name; a procedure of this name replaces it.",
     },
     Entry {
         name: "unset",
@@ -1606,7 +1617,7 @@ const NAMESPACE_CORPUS: &[Entry] = &[
     Entry {
         name: "path",
         synopsis: "namespace path ?namespaceList?",
-        summary: "Refused: it changes how a later name resolves, which this frontend resolved while compiling.",
+        summary: "The namespaces a command name is looked for in after the current one and before the global one; with a list, set them.",
     },
     Entry {
         name: "qualifiers",
@@ -1621,7 +1632,7 @@ const NAMESPACE_CORPUS: &[Entry] = &[
     Entry {
         name: "unknown",
         synopsis: "namespace unknown ?script?",
-        summary: "Refused, for the same reason `namespace path` is.",
+        summary: "The command prefix a call to a name no command has is handed to; with a script, set it.",
     },
     Entry {
         name: "upvar",

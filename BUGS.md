@@ -16,6 +16,15 @@ approximated, and nothing is silently mis-run.
   `append`, `if` / `elseif` / `else`, `while`, `for`, `foreach`, `switch`,
   `break`, `continue`, `global`, and command substitution of any of them
   (`src/compiler.rs`, `src/control.rs`).
+- **Command lookup.** A name is looked for in the current namespace, along its
+  `namespace path`, then in the global namespace (`src/cmd_namespace.rs`,
+  `on_path`); a call nothing answers goes to the `namespace unknown` handler or
+  the `unknown` procedure, in the caller's frame; and `interp alias {}` makes a
+  command of a prefix (`src/cmd_interp.rs`). Inside a namespace that has a path, a
+  call to anything but a built-in command is resolved when it runs; a built-in
+  keeps its own lowering unless a command of its name is known to be on the path
+  when the script is compiled, so one a *later* `eval` or `source` defines there is
+  not found by code compiled before it.
 - **Return codes.** Tcl's `ok` / `error` / `return` / `break` / `continue` — and
   any other integer — as one mechanism rather than five special cases. `return
   ?-code c? ?-level n?` raises one; `catch script ?result? ?options?` reports the
@@ -800,12 +809,12 @@ approximated, and nothing is silently mis-run.
   `NONE`; a site this does not know is `NONE` where tclsh has a specific code —
   `info frame`'s `TCL LOOKUP LEVEL` and the `TCL VALUE DATE` / `CLOCK
   badInputString` family of `clock scan`.
-- **`namespace path` and `namespace unknown`.** Both change how a name
-  resolves *after* the point this frontend resolved it, so honouring them would
-  mean re-resolving names at run time. Refused where they are written.
-  `namespace upvar` was refused with them; with the namespace and every
-  `otherVar` written out it is the `upvar #0` to the fully qualified name, and is
-  lowered as that. A computed namespace or `otherVar` is still refused.
+- **A computed `namespace upvar` namespace or `otherVar`.** Written out, the
+  command is the `upvar #0` to the fully qualified name, and is lowered as that.
+- **Child interpreters.** `interp` works on the one interpreter a script runs in:
+  `alias`, `aliases`, `eval`, `exists`, `issafe`, `children` and `hidden` by the
+  path `{}`. `interp create`, and every subcommand that needs a child, is
+  `"interp create" is not supported yet` when it runs.
 - **A computed `namespace eval` name or body inside a procedure.** At a
   script's top level the command runs as the list its words make, where every
   word is written out. Inside a procedure that list would run against the
@@ -887,18 +896,10 @@ approximated, and nothing is silently mis-run.
   a compile-time binding (`Compiler::top_aliases`) and is coherent everywhere —
   at the global frame that covers the relative level `0` as well as `#0`, so
   `set x 5; upvar 0 x y` at a script's top level makes `y` and `x` one variable.
-- **Every command outside those above.** `interp`, `socket`,
-  … An unknown command name is `invalid command name
+- **Every command outside those above.** `socket`, `zlib`, … An unknown command name is `invalid command name
   "…"`, raised when the command runs — `puts [catch {nosuchcmd} m]` is `1` —
   because the compiler lowers that refusal as code rather than deciding it (see
   `Compiler::defer`).
-- **An ensemble subcommand mapped to a builtin that names a variable, inside a
-  procedure body.** The call is resolved through the ensemble's map when it runs
-  and the builtin is evaluated as a list against the interpreter's table, not the
-  procedure's frame, so `incr` reached through an ensemble writes the global. A
-  computed command name and a `{*}` command do run against the frame (see the
-  `{*}` entry under "Implemented"); the ensemble path has no body's
-  declarations to project with.
 - **`lseq` as an abstract list.** tclsh 9 keeps a series as start, step and
   length and computes an element when asked, so `llength [lseq 0 count
   4294967296]` answers at once. Here the series is written out as the list it
@@ -2170,7 +2171,7 @@ than an unexamined one. Measured against the 2000-program run above.
   second half of the same record, carried by the chunk itself and read by
   `VM::slot_names_at`, which is what the projection uses. See the refusal list
   above.
-- **Commands tclrs does not have.** `interp`, `socket`,
+- **Commands tclrs does not have.** `socket`,
   `timerate`, `fcopy`, `fileevent`
   and `zlib` are outside the command set entirely, so a generated use
   of one is `invalid command name` and says nothing about parity. `{*}`
@@ -2182,9 +2183,8 @@ than an unexamined one. Measured against the 2000-program run above.
   `ledit`, `rename` and the `namespace` name queries are drawn from option and
   argument pools by `misc_stmt` in `scripts/fuzz/gen.tcl`, each statement under
   a `catch` that prints the code and message so a refusal does not end the case.
-  The pools leave out what tclrs documents as unimplemented — `namespace path` —
-  because each
-  would spend most of a run re-finding the same refusal.
+  The pools do not draw `namespace path`, `namespace unknown` or `interp`, which
+  `tests/command_lookup_golden.rs` covers.
 - **`array` on a procedure local, `unset` of one, and `eval` inside a procedure
   body** are generated, at `RARE_SHAPE_RATE` — so are the `dict` subcommands
   outside the implemented set. All three were refusals when the rate was named

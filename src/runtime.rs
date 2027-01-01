@@ -183,6 +183,32 @@ impl TclError {
         self
     }
 
+    /// A `wrong # args` raised by the command whose first words are `prefix`, as
+    /// seen by the script, which wrote `called` for them: an ensemble and its
+    /// subcommand, or an alias (`TclInitRewriteEnsemble`, `generic/tclEnsemble.c`).
+    pub(crate) fn usage_of(mut self, prefix: &[String], called: &str) -> Self {
+        // One with a record was raised by something the command went on to run.
+        let direct = self.info.as_ref().is_none_or(|i| i.entries.is_empty());
+        let usage = self
+            .msg
+            .strip_prefix("wrong # args: should be \"")
+            .and_then(|usage| usage.strip_suffix('"'))
+            .filter(|_| direct);
+        let rest = usage.and_then(|usage| {
+            let mut words = usage.split(' ');
+            (words.next() == prefix.first().map(String::as_str)).then(|| {
+                words
+                    .skip(prefix.len() - 1)
+                    .flat_map(|word| [" ", word])
+                    .collect::<String>()
+            })
+        });
+        if let Some(rest) = rest {
+            self.msg = format!("wrong # args: should be \"{called}{rest}\"");
+        }
+        self
+    }
+
     /// Leave a procedure's body, as `InterpProcNR2` does: a `return` spends a
     /// level ([`TclError::descend`]), and a `break` or `continue` that reaches
     /// the boundary as itself — not carried there by a `return` — is an error
@@ -717,6 +743,8 @@ pub(crate) struct State {
     limit: usize,
     /// The coroutines ([`crate::coro`]).
     pub(crate) coros: coro::Coros,
+    /// The commands `interp alias` made ([`crate::cmd_interp`]).
+    pub(crate) interp_aliases: crate::cmd_interp::Aliases,
     /// The `after` scripts this interpreter has registered and not yet run.
     /// Tcl keeps them on the interpreter too (`Tcl_SetAssocData(interp,
     /// "tclAfter", …)`, `generic/tclTimer.c:801-807`); see
@@ -823,6 +851,7 @@ impl Interp {
                 depth: 0,
                 limit: DEFAULT_RECURSION_LIMIT,
                 coros: coro::Coros::default(),
+                interp_aliases: crate::cmd_interp::Aliases::default(),
                 afters: crate::cmd_after::Afters::default(),
                 oo: crate::oo::Oo::default(),
             })),
@@ -1103,6 +1132,12 @@ fn live_arrays(state: &State, src: &str) -> Vec<String> {
                     let pair = crate::list::join(&[alias, command]);
                     format!("{}{pair}", crate::compiler::ALIAS_MARK)
                 }),
+        )
+        .chain(
+            state
+                .ns
+                .path_facts()
+                .map(|fact| format!("{}{fact}", crate::compiler::PATH_MARK)),
         )
         .collect();
     names.sort_unstable();
@@ -2357,6 +2392,9 @@ impl Hooks {
                     crate::cmd_namespace::extension(&interp, vm, id, arg)
                 }
                 id if coro::is_op(id) => coro::extension(&interp, vm, id, arg),
+                id if crate::cmd_interp::is_op(id) => {
+                    crate::cmd_interp::extension(&interp, vm, id, arg)
+                }
                 id if crate::cmd_source::is_op(id) => {
                     crate::cmd_source::extension(&interp, vm, id, arg)
                 }
@@ -2842,7 +2880,7 @@ fn info_names_op(interp: &Shared, vm: &mut VM, which: u8) -> Result<(), TclError
             let qualified = filter.as_deref().is_some_and(|p| p.contains("::"));
             let state = interp.lock().expect("interpreter lock");
             crate::cmd_namespace::visible_commands(
-                &state.ns,
+                &state,
                 &here,
                 which == crate::cmd_info::COMMANDS,
                 qualified,
