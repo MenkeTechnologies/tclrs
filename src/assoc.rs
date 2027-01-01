@@ -911,6 +911,10 @@ impl Compiler {
         ) {
             return self.error(format!("array {sub} is not supported yet"));
         }
+        let traced = args.get(1).and_then(|w| w.as_literal());
+        if let Some(name) = traced.filter(|name| self.is_traced(name)) {
+            crate::cmd_trace::emit_array_event(self, name);
+        }
         if sub == "for" {
             return self.array_for(&args[1..]);
         }

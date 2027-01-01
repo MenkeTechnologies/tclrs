@@ -23,9 +23,10 @@
 //!   the run-time dispatch instead of directly, and `enter` and `leave` callbacks
 //!   run around it with the command string, and the code and result on leave.
 //!
-//! Not modelled: `array` traces on the `array` command, traces on a procedure's
-//! own locals, `enterstep` and `leavestep`, and a trace through an `upvar`
-//! alias.
+//!   An `array` command on a traced name fires `array` ahead of its own work.
+//!
+//! Not modelled: traces on a procedure's own locals, `enterstep` and
+//! `leavestep`, and a trace through an `upvar` alias.
 
 use std::sync::Arc;
 
@@ -38,8 +39,10 @@ use crate::runtime::{to_tcl_string, Shared, TclError};
 /// Extension opcode ids owned by this module.
 pub mod ext {
     pub use crate::compiler::ext::TRACE_BASE as BASE;
-    /// `[arg …]` → the command's value. The inline operand is the word count.
+    /// `[place, arg …]` → the command's value. The inline operand is the word count.
     pub const TRACE: u16 = BASE;
+    /// `[key, name]` → nothing, having fired the variable's `array` traces.
+    pub const ARRAY: u16 = BASE + 1;
 }
 
 /// The command names this module claims.
@@ -126,23 +129,64 @@ pub(crate) fn compile(c: &mut Compiler, args: &[Word]) -> Result<(), CompileErro
             _ => {}
         }
     }
+    // Which variable a name is depends on where the command stands: one written
+    // out is settled here, behind a mark, and a computed one in this namespace.
+    let place = match (literal(1), literal(2)) {
+        (Some("variable"), Some(name)) => format!("={}", c.traced_key(name)),
+        _ if c.scope.is_some() => "::".to_string(),
+        _ => c.ns.current.clone(),
+    };
+    c.push_str(&place);
     for w in args {
         c.word(w)?;
     }
-    c.emit(Op::Extended(ext::TRACE, argc), 1 - i32::from(argc));
+    c.emit(Op::Extended(ext::TRACE, argc), -i32::from(argc));
     Ok(())
 }
 
 // ── running ──────────────────────────────────────────────────────────────
 
+/// The variable `name` is, `place` being what [`compile`] pushed: the key the
+/// global table keeps it under.
+fn variable_key(state: &crate::runtime::State, place: &str, name: &str) -> String {
+    use crate::cmd_namespace::{resolve, store_key};
+    let index = name.find('(').map_or("", |at| &name[at..]);
+    if let Some(key) = place.strip_prefix('=') {
+        return format!("{key}{index}");
+    }
+    let base = &name[..name.len() - index.len()];
+    let here = resolve(place, base);
+    let here = store_key(&here);
+    // A simple name the namespace has no variable of is the global one.
+    let global = !base.contains("::")
+        && !state.globals.contains_key(here)
+        && state.globals.contains_key(base);
+    format!("{}{index}", if global { base } else { here })
+}
+
+/// Fire the `array` traces of the variable `name`, which the command being
+/// lowered goes on to use as an array.
+pub(crate) fn emit_array_event(c: &mut Compiler, name: &str) {
+    let key = c.traced_key(name);
+    c.push_str(&key);
+    c.push_str(name);
+    c.emit(Op::Extended(ext::ARRAY, 0), -2);
+}
+
 /// `trace ?option? …` — `Tcl_TraceObjCmd`.
-pub(crate) fn run(interp: &Shared, vm: &mut VM, argc: u8) -> Result<(), TclError> {
+pub(crate) fn run(interp: &Shared, vm: &mut VM, id: u16, argc: u8) -> Result<(), TclError> {
+    if id == ext::ARRAY {
+        let name = to_tcl_string(&vm.pop());
+        let key = to_tcl_string(&vm.pop());
+        return fire_variable(interp, vm, &key, &name, "array");
+    }
     let mut words = Vec::with_capacity(argc as usize);
     for _ in 0..argc {
         words.push(to_tcl_string(&vm.pop()));
     }
     words.reverse();
-    let result = trace(interp, &words).map_err(TclError::plain)?;
+    let place = to_tcl_string(&vm.pop());
+    let result = trace(interp, &place, &words).map_err(TclError::plain)?;
     vm.push(Value::Str(Arc::new(result)));
     Ok(())
 }
@@ -168,7 +212,7 @@ fn choose<'a>(word: &str, from: &'a [&'a str], what: &str) -> Result<&'a str, St
     ))
 }
 
-fn trace(interp: &Shared, words: &[String]) -> Result<String, String> {
+fn trace(interp: &Shared, place: &str, words: &[String]) -> Result<String, String> {
     let Some(option) = words.first() else {
         return Err("wrong # args: should be \"trace option ?arg ...?\"".to_string());
     };
@@ -191,23 +235,15 @@ fn trace(interp: &Shared, words: &[String]) -> Result<String, String> {
             let mut state = interp.lock().expect("interpreter lock");
             match kind {
                 "variable" => {
+                    let key = variable_key(&state, place, name);
                     if option == "add" {
-                        if let Some(at) = name.rfind("::") {
-                            let parent = &name[..at];
-                            let parent = if parent.is_empty() { "::" } else { parent };
-                            if !state.ns.exists(parent) {
-                                return Err(format!(
-                                    "can't trace \"{name}\": parent namespace doesn't exist"
-                                ));
-                            }
+                        let parent = key.rfind("::").map(|at| format!("::{}", &key[..at]));
+                        if parent.is_some_and(|parent| !state.ns.exists(&parent)) {
+                            return Err(format!(
+                                "can't trace \"{name}\": parent namespace doesn't exist"
+                            ));
                         }
                     }
-                    let key = crate::cmd_namespace::store_key(name).to_string();
-                    let key = if name.starts_with("::") {
-                        key
-                    } else {
-                        name.clone()
-                    };
                     if option == "add" {
                         state.traces.vars.push(VarTrace {
                             name: key,
@@ -268,12 +304,7 @@ fn trace(interp: &Shared, words: &[String]) -> Result<String, String> {
             let state = interp.lock().expect("interpreter lock");
             let pairs: Vec<String> = match kind {
                 "variable" => {
-                    let key = crate::cmd_namespace::store_key(name).to_string();
-                    let key = if name.starts_with("::") {
-                        key
-                    } else {
-                        name.clone()
-                    };
+                    let key = variable_key(&state, place, name);
                     state
                         .traces
                         .vars
@@ -359,13 +390,15 @@ fn callback(script: &str, args: &[String]) -> String {
     crate::list::join(&words)
 }
 
-/// Run the traces of variable `name` (`a` or `a(i)`) for `op`, newest first.
+/// Run the traces of the variable the global table keeps under `key`, which the
+/// access wrote as `name` (`a` or `a(i)`), for `op`, newest first.
 ///
 /// `verb` is what the access was doing — `set`, `read` or `unset` — which is how
 /// a callback's error is worded: `can't set "x": message`.
 pub(crate) fn fire_variable(
     interp: &Shared,
     vm: &mut VM,
+    key: &str,
     name: &str,
     op: &str,
 ) -> Result<(), TclError> {
@@ -375,17 +408,17 @@ pub(crate) fn fire_variable(
     };
     let scripts: Vec<String> = {
         let mut state = interp.lock().expect("interpreter lock");
-        if state.traces.vars.is_empty() || state.traces.active.contains(&base) {
+        if state.traces.vars.is_empty() || state.traces.active.iter().any(|n| n == key) {
             return Ok(());
         }
-        let key = crate::cmd_namespace::store_key(&base).to_string();
+        let element = index.as_ref().map(|i| format!("{key}({i})"));
         let matching: Vec<String> = state
             .traces
             .vars
             .iter()
             .rev()
             .filter(|t| {
-                (t.name == key || t.name == base || Some(&t.name) == Some(&name.to_string()))
+                (t.name == key || Some(&t.name) == element.as_ref())
                     && t.ops.iter().any(|o| o == op)
             })
             .map(|t| t.script.clone())
@@ -393,7 +426,7 @@ pub(crate) fn fire_variable(
         if matching.is_empty() {
             return Ok(());
         }
-        state.traces.active.push(base.clone());
+        state.traces.active.push(key.to_string());
         matching
     };
     let mut outcome = Ok(());
@@ -419,12 +452,13 @@ pub(crate) fn fire_variable(
         .expect("interpreter lock")
         .traces
         .active
-        .retain(|n| *n != base);
+        .retain(|n| n != key);
     match outcome {
         // The refusal reaches the access in the access's own words.
         Err(e) if op != "unset" => {
             let verb = match op {
                 "read" => "read",
+                "array" => "trace array",
                 _ => "set",
             };
             let kind = match op {
@@ -446,18 +480,15 @@ pub(crate) fn fire_variable(
     }
 }
 
-/// An `unset` of the whole variable ends its traces, once they have run.
-pub(crate) fn forget_variable(interp: &Shared, name: &str) {
-    if name.contains('(') {
-        return;
-    }
-    let key = crate::cmd_namespace::store_key(name).to_string();
-    interp
-        .lock()
-        .expect("interpreter lock")
-        .traces
-        .vars
-        .retain(|t| t.name != key && t.name != name);
+/// An `unset` of a variable, or of one `element` of it, ends its traces once they
+/// have run.
+pub(crate) fn forget_variable(interp: &Shared, key: &str, element: Option<&str>) {
+    let gone = |t: &VarTrace| match element {
+        Some(element) => t.name == format!("{key}({element})"),
+        None => t.name.split('(').next() == Some(key),
+    };
+    let mut state = interp.lock().expect("interpreter lock");
+    state.traces.vars.retain(|t| !gone(t));
 }
 
 /// Queue the callbacks of every trace of command `old` for `op` — `rename` or

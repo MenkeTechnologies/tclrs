@@ -2507,7 +2507,7 @@ impl Hooks {
                 id if crate::cmd_process::is_op(id) => {
                     crate::cmd_process::run(&interp, vm, id, arg, &out)
                 }
-                id if crate::cmd_trace::is_op(id) => crate::cmd_trace::run(&interp, vm, arg),
+                id if crate::cmd_trace::is_op(id) => crate::cmd_trace::run(&interp, vm, id, arg),
                 id if crate::cmd_prefix::is_op(id) => crate::cmd_prefix::run(vm, id, arg),
                 // The channel ops write through the running interpreter's own
                 // output, so that `puts stdout x` reaches wherever `puts x`

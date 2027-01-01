@@ -2212,14 +2212,23 @@ impl Compiler {
     /// A `trace add variable name` was written: `name` is traced, wherever in
     /// the script it is accessed.
     pub(crate) fn note_traced_variable(&mut self, name: &str) {
-        let base = name.split('(').next().unwrap_or(name);
-        let key = match self.scope {
-            None => crate::cmd_namespace::resolve(&self.ns.current, base),
-            Some(_) => base.to_string(),
-        };
-        let key = crate::cmd_namespace::store_key(&key).to_string();
+        let key = self.traced_key(name);
         self.noted_traces.insert(format!("{TRACE_MARK}{key}"));
         self.traced.insert(key);
+    }
+
+    /// The global table's key for the variable a `trace` written here names. A
+    /// procedure's own local has none, and keeps its name.
+    pub(crate) fn traced_key(&self, name: &str) -> String {
+        let base = name.split('(').next().unwrap_or(name);
+        let key = match self.scope.as_ref() {
+            None => crate::cmd_namespace::resolve(&self.ns.current, base),
+            Some(scope) if scope.globals.contains(base) || base.contains("::") => {
+                crate::cmd_namespace::declared_key(self, base)
+            }
+            Some(_) => base.to_string(),
+        };
+        crate::cmd_namespace::store_key(&key).to_string()
     }
 
     /// A `trace add execution name` was written.
@@ -2257,14 +2266,11 @@ impl Compiler {
             return false;
         }
         let base = name.split('(').next().unwrap_or(name);
-        let key = match self.scope.as_ref() {
-            None => crate::cmd_namespace::resolve(&self.ns.current, base),
-            Some(scope) if base.starts_with("::") || scope.globals.contains(base) => {
-                base.to_string()
-            }
-            Some(_) => return false,
-        };
-        self.traced.contains(crate::cmd_namespace::store_key(&key))
+        let local = self
+            .scope
+            .as_ref()
+            .is_some_and(|scope| !base.contains("::") && !scope.globals.contains(base));
+        !local && self.traced.contains(&self.traced_key(base))
     }
 
     /// [`assoc::target_of`], except that a traced variable answers `None`: every

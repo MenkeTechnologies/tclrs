@@ -1187,8 +1187,10 @@ pub(crate) fn dyn_get_op(interp: &Shared, vm: &mut VM, absent: u8) -> Result<(),
     let declared = to_tcl_string(&vm.pop());
     // `append` reads without a read trace; every other reader fires one first,
     // and the trace may set the variable the read then finds.
-    if absent != 3 && is_global_access(interp, vm, &name, &declared) {
-        crate::cmd_trace::fire_variable(interp, vm, &name, "read")?;
+    if absent != 3 {
+        if let Some(key) = global_access(interp, vm, &name, &declared) {
+            crate::cmd_trace::fire_variable(interp, vm, &key, &name, "read")?;
+        }
     }
     let link = dynamic_link(interp, vm, &name, &declared)?;
     // What an unset variable answers is the reading command's business: `incr`
@@ -1296,16 +1298,16 @@ pub(crate) fn dyn_set_op(interp: &Shared, vm: &mut VM) -> Result<(), TclError> {
         )));
     };
     *cell = value;
-    if is_global_access(interp, vm, &name, &declared) {
-        crate::cmd_trace::fire_variable(interp, vm, &name, "write")?;
+    if let Some(key) = global_access(interp, vm, &name, &declared) {
+        crate::cmd_trace::fire_variable(interp, vm, &key, &name, "write")?;
     }
     Ok(())
 }
 
-/// Whether the variable a computed name spells is a global: written with its
-/// `::`, declared global in the body, or reached from a script that runs at the
-/// global level. Only a global holds traces.
-fn is_global_access(interp: &Shared, vm: &VM, name: &str, declared: &str) -> bool {
+/// The key of the global a computed name spells, while any variable is traced:
+/// one written with its `::`, declared global in the body, or reached from a
+/// script that runs at the global level. Only a global holds traces.
+fn global_access(interp: &Shared, vm: &VM, name: &str, declared: &str) -> Option<String> {
     if interp
         .lock()
         .expect("interpreter lock")
@@ -1313,14 +1315,15 @@ fn is_global_access(interp: &Shared, vm: &VM, name: &str, declared: &str) -> boo
         .vars
         .is_empty()
     {
-        return false;
+        return None;
     }
     let (base, _) = split_element(name);
     let bound = crate::levels::decode_declared(declared);
-    global_named(interp, vm, &base, &bound).is_some_and(|key| {
-        crate::cmd_namespace::is_namespaced(&key)
+    let key = global_named(interp, vm, &base, &bound).filter(|key| {
+        crate::cmd_namespace::is_namespaced(key)
             || interp.lock().expect("interpreter lock").view.is_none()
-    })
+    })?;
+    Some(crate::cmd_namespace::store_key(&key).to_string())
 }
 
 /// [`ext::DYN_UNSET`]: `[declared, name]` → nothing.
@@ -1381,9 +1384,11 @@ pub(crate) fn dyn_unset_op(interp: &Shared, vm: &mut VM, complain: bool) -> Resu
             "can't unset \"{name}\": no such variable"
         )));
     }
-    if existed && is_global_access(interp, vm, &name, &declared) {
-        crate::cmd_trace::fire_variable(interp, vm, &name, "unset")?;
-        crate::cmd_trace::forget_variable(interp, &name);
+    let global = global_access(interp, vm, &name, &declared).filter(|_| existed);
+    if let Some(key) = global {
+        crate::cmd_trace::fire_variable(interp, vm, &key, &name, "unset")?;
+        let (_, element) = split_element(&name);
+        crate::cmd_trace::forget_variable(interp, &key, element.as_deref());
     }
     Ok(())
 }
