@@ -938,7 +938,7 @@ impl Interp {
     /// one interpreter per `Tcl_Interp *` without owning it.
     #[cfg(feature = "tk")]
     pub(crate) fn into_shared(self) -> Shared {
-        self.shared
+        self.shared.clone()
     }
 
     /// The same handle, without giving up ownership: a Tk session hands it to
