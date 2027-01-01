@@ -2,13 +2,13 @@
 # seed: 1   case: 00293   depth: 3   generator: scripts/fuzz/gen.tcl   shrink: 13 -> 4 lines in 3 round(s), 51/400 candidates checked
 # verdict: PASS	failed alike	
 # tclsh: 9.0.4
-# tclrs: tclrs 0.4.1
+# tclrs: tclrs 0.4.13
 # tclsh-status: 1
 # tclsh-stdout: 
 # tclsh-stderr: expected boolean value but got "abc"\n
 # tclrs-status: 1
 # tclrs-stdout: 
-# tclrs-stderr: expected boolean value but got "abc"\n
+# tclrs-stderr: expected boolean value but got "abc"\n    while executing\n"if {(10) ? "abc" : "1.0"} {foreach e12 x {puts [string length {[}]}} elseif {-0.0 - -65536} {set v13 "x"; set w14 0; while {$w14 < 2} {incr w14; puts ..."\n    ("default" arm line 1)\n    invoked from within\n"switch -glob "pre-$d6-post" {a* {foreach e8 {a b c} {lappend s4 1.5; break}} {[ab]*} {set v9 -1; catch {if {0 + -1} {unset s2}; set d11 [dict create a..."\n    (file "target/fuzz/work/record/driven.tcl" line 23)\n
 #
 # The case itself is the sibling .tcl file. It is run spliced into
 # scripts/fuzz/drive.tcl, which is what the captured output above is of.

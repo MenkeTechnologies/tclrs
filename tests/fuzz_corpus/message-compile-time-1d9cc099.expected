@@ -2,13 +2,13 @@
 # seed: 1   case: 00307   depth: 3   generator: scripts/fuzz/gen.tcl   shrink: 27 -> 3 lines in 4 round(s), 68/400 candidates checked
 # verdict: PASS	failed alike	
 # tclsh: 9.0.4
-# tclrs: tclrs 0.4.1
+# tclrs: tclrs 0.4.13
 # tclsh-status: 1
 # tclsh-stdout: 
 # tclsh-stderr: exponent too large\n
 # tclrs-status: 1
 # tclrs-stdout: 
-# tclrs-stderr: exponent too large\n
+# tclrs-stderr: exponent too large\n    while executing\n"if {8 ** 99999999999999999999 * 16} {set w12 0; while {$w12 < 3} {incr w12; if {$s1 ? -1 : 2} {continue}}; catch {puts [string index "x" end]; append ..."\n    (file "target/fuzz/work/record/driven.tcl" line 22)\n
 #
 # The case itself is the sibling .tcl file. It is run spliced into
 # scripts/fuzz/drive.tcl, which is what the captured output above is of.

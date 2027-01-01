@@ -191,7 +191,9 @@ pub(crate) fn source(interp: &crate::runtime::Shared, path: &str) -> Result<Stri
     // `source` spends that one level, so a plain `return x` there is the
     // value `x` and a `return -code break` is a `break` to whatever sourced
     // the file (both measured against tclsh 9.0.4).
-    match crate::runtime::run_source(interp, &text) {
+    let outcome = crate::runtime::run_file(interp, &text)
+        .map_err(|e| e.labelled(|line| format!("(file \"{path}\" line {line})")));
+    match outcome {
         Ok(v) => Ok(to_tcl_string(&v)),
         Err(e) if e.visible_code() == crate::runtime::TCL_RETURN => {
             let e = e.descend();

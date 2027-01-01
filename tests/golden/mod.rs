@@ -9,8 +9,8 @@
 //! checked against it, so a stale pin (a record made from a misread) is caught
 //! locally instead of silently becoming the expectation.
 //!
-//! Only stdout and the exit status are pinned. A case that wants an error
-//! message wraps the command in `catch` and prints the result.
+//! stdout and the exit status are pinned, and stderr for a program that writes
+//! to it, with the script's directory taken out of the paths it names.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -23,6 +23,8 @@ pub struct Case {
     pub script: &'static str,
     /// Everything the program writes to stdout.
     pub stdout: &'static str,
+    /// Everything it writes to stderr, where that is pinned.
+    pub stderr: Option<&'static str>,
     /// The process exit status.
     pub status: i32,
 }
@@ -33,7 +35,26 @@ pub const fn ok(name: &'static str, script: &'static str, stdout: &'static str) 
         name,
         script,
         stdout,
+        stderr: None,
         status: 0,
+    }
+}
+
+/// A pinned program that writes to stderr, as one that fails does.
+#[allow(dead_code)]
+pub const fn failing(
+    name: &'static str,
+    script: &'static str,
+    stdout: &'static str,
+    stderr: &'static str,
+    status: i32,
+) -> Case {
+    Case {
+        name,
+        script,
+        stdout,
+        stderr: Some(stderr),
+        status,
     }
 }
 
@@ -105,10 +126,12 @@ pub fn check(group: &str, cases: &[Case]) {
         }
         for (label, binary) in engines {
             let got = run(&binary, &file);
-            if got.stdout != case.stdout || got.status != case.status {
+            let stderr = got.stderr.replace(&format!("{}/", dir.display()), "");
+            let wrong = case.stderr.is_some_and(|expected| expected != stderr);
+            if got.stdout != case.stdout || got.status != case.status || wrong {
                 failures.push(format!(
-                    "{}: {label}\n  script:   {:?}\n  expected: {:?} (status {})\n  got:      {:?} (status {})\n  stderr:   {:?}",
-                    case.name, case.script, case.stdout, case.status, got.stdout, got.status, got.stderr
+                    "{}: {label}\n  script:   {:?}\n  expected: {:?} {:?} (status {})\n  got:      {:?} {:?} (status {})",
+                    case.name, case.script, case.stdout, case.stderr, case.status, got.stdout, stderr, got.status
                 ));
             }
         }

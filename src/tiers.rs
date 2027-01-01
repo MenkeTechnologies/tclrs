@@ -244,17 +244,17 @@ mod tests {
     }
 
     /// The Tcl spelling of that same loop. Its counter is a VM global rather
-    /// than a frame slot, which the *block* tier still refuses — so the chunk
-    /// as a whole is not compiled — but the tracing tier promotes a referenced
-    /// global to a register at trace entry and spills it at every exit, so the
-    /// loop itself reaches native code.
+    /// than a frame slot, which the tracing tier promotes to a register at trace
+    /// entry and spills at every exit, so the loop itself reaches native code.
+    /// The *block* tier still refuses the chunk as a whole, for the extension
+    /// ops around the loop.
     #[test]
     fn the_tcl_counter_loop_is_traced_through_its_globals() {
         let report = report("set i 0\nwhile {$i < 1000} {incr i}").expect("runs");
         assert!(!report.block_eligible, "{report}");
         assert!(
-            report.ineligible.contains_key("GetVar") && report.ineligible.contains_key("SetVar"),
-            "the variable ops are what keep the whole chunk out: {report}"
+            report.ineligible.keys().eq(["Extended"]),
+            "the extension ops are what keep the whole chunk out: {report}"
         );
         assert_eq!(report.loops.len(), 1, "{report}");
         assert!(report.loops[0].trace_eligible, "{report}");

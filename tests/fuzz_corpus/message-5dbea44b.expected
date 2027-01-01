@@ -2,13 +2,13 @@
 # seed: 1   case: 00207   depth: 3   generator: scripts/fuzz/gen.tcl   shrink: 17 -> 4 lines in 3 round(s), 56/400 candidates checked
 # verdict: PASS	failed alike	
 # tclsh: 9.0.4
-# tclrs: tclrs 0.4.1
+# tclrs: tclrs 0.4.13
 # tclsh-status: 1
 # tclsh-stdout: 
 # tclsh-stderr: cannot use floating-point value "0.1" as operand of "~"\n
 # tclrs-status: 1
 # tclrs-stdout: 
-# tclrs-stderr: cannot use floating-point value "0.1" as operand of "~"\n
+# tclrs-stderr: cannot use floating-point value "0.1" as operand of "~"\n    invoked from within\n"expr {~0.1}"\n    ("default" arm line 1)\n    invoked from within\n"switch -exact [expr {$s2 ? 42 : 0}] {* {set w8 0; while {$w8 < 1} {incr w8; while {$w9 < 2} {incr w9; puts {a b c}}}} a* {foreach e10 "back\\\\slash" {p..."\n    (file "target/fuzz/work/record/driven.tcl" line 23)\n
 #
 # The case itself is the sibling .tcl file. It is run spliced into
 # scripts/fuzz/drive.tcl, which is what the captured output above is of.

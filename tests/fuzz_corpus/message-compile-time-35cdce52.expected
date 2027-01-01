@@ -2,13 +2,13 @@
 # seed: 1   case: 00365   depth: 3   generator: scripts/fuzz/gen.tcl   shrink: 17 -> 2 lines in 4 round(s), 45/400 candidates checked
 # verdict: PASS	failed alike	
 # tclsh: 9.0.4
-# tclrs: tclrs 0.4.1
+# tclrs: tclrs 0.4.13
 # tclsh-status: 1
 # tclsh-stdout: 
 # tclsh-stderr: invalid bareword "end"\n
 # tclrs-status: 1
 # tclrs-stdout: 
-# tclrs-stderr: invalid bareword "end"\nin expression "42 ni end-1";\nshould be "$end" or "{end}" or "end(...)" or ...\n    (file "target/fuzz/work/record/driven.tcl" line 22)\n
+# tclrs-stderr: invalid bareword "end"\nin expression "42 ni end-1";\nshould be "$end" or "{end}" or "end(...)" or ...\n    (parsing expression "42 ni end-1")\n    invoked from within\n"if {42 ni end-1} {switch -glob 7 {a?c {puts [string length "x"]; switch -glob $s2 {a*b*c {puts [format %g [expr {$s1 ? 1 : 255}]]} a* {puts [dict size..."\n    (file "target/fuzz/work/record/driven.tcl" line 22)\n
 #
 # The case itself is the sibling .tcl file. It is run spliced into
 # scripts/fuzz/drive.tcl, which is what the captured output above is of.

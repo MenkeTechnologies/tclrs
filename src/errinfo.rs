@@ -62,6 +62,9 @@ pub(crate) enum BodyKind {
     TryOn,
     TryTrap,
     TryFinally,
+    /// An arm of a `switch` tclsh did not compile; the number is its label's in
+    /// [`CmdMap::arms`].
+    Arm(usize),
     /// A procedure body: a container of its own, whose lines count from it, but
     /// logged through the frame rather than as a body.
     Proc,
@@ -82,6 +85,15 @@ impl BodyKind {
             ("proc", _) => Some(BodyKind::Proc),
             _ => None,
         }
+    }
+
+    /// Whether this is one of the scripts of a `try`, which is not logged: only
+    /// what it ran is.
+    fn of_try(self) -> bool {
+        matches!(
+            self,
+            BodyKind::TryBody | BodyKind::TryOn | BodyKind::TryTrap | BodyKind::TryFinally
+        )
     }
 
     /// The line `Tcl_AppendObjToErrorInfo` adds when an error leaves the body,
@@ -109,7 +121,7 @@ impl BodyKind {
             BodyKind::TryOn => format!("(\"try ... on\" handler line {line})"),
             BodyKind::TryTrap => format!("(\"try ... trap\" handler line {line})"),
             BodyKind::TryFinally => format!("(\"try ... finally\" body line {line})"),
-            BodyKind::Try | BodyKind::Proc => String::new(),
+            BodyKind::Arm(_) | BodyKind::Try | BodyKind::Proc => String::new(),
         }
     }
 }
@@ -135,6 +147,28 @@ pub(crate) struct CmdRec {
     /// The command whose body this one is directly inside, when that command is
     /// a container of its own ([`BodyKind`]).
     pub outer: Option<(usize, BodyKind)>,
+    /// The command this one is written in, and where in it.
+    pub parent: Option<(usize, Link)>,
+    /// The line within the text the command was parsed from, whatever container
+    /// that text is in.
+    pub local: usize,
+}
+
+/// Where in the command it is written in a command sits.
+///
+/// tclsh evaluates the commands of a script file without compiling them
+/// (`TclEvalEx`), and a command substitution in one of their words the same way:
+/// each of them is logged. What such a command evaluates — a loop's body, an
+/// expression — is compiled, and there only the innermost command is.
+#[derive(Clone, Debug)]
+pub(crate) enum Link {
+    /// A command substitution in one of its words.
+    Word,
+    /// A command substitution in an expression it evaluates.
+    Expression,
+    /// A script it runs, with what it calls the script when it logs an error
+    /// out of it ([`Builder::label`]).
+    Body(Option<String>),
 }
 
 /// Every command of one chunk.
@@ -142,6 +176,8 @@ pub(crate) struct CmdRec {
 pub(crate) struct CmdMap {
     pub recs: Vec<CmdRec>,
     pub sources: Vec<Arc<String>>,
+    /// What the arms of the `switch` commands tclsh does not compile are called.
+    pub arms: Vec<String>,
     /// The op ranges of the operator subexpressions tclsh folds while it
     /// compiles; see [`Builder::folded`].
     pub folded: Vec<(usize, usize)>,
@@ -152,6 +188,99 @@ impl CmdMap {
         self.sources[rec.src]
             .get(rec.span.0..rec.span.1)
             .unwrap_or("")
+    }
+
+    fn entry(&self, rec: &CmdRec, depth: usize, hidden: bool) -> Entry {
+        Entry {
+            text: self.text(rec).to_string(),
+            line: rec.line,
+            ctx: Ctx::None,
+            depth,
+            range: (rec.start, rec.end),
+            kind: rec.kind,
+            hidden,
+            call: None,
+        }
+    }
+
+    /// What contains a command on `line` of a body of this kind.
+    fn body(&self, kind: BodyKind, line: usize) -> Ctx {
+        match kind {
+            BodyKind::Arm(at) => Ctx::Done {
+                line: Some(format!("({} {line})", self.arms[at])),
+                stack: "EVAL".to_string(),
+            },
+            _ => Ctx::Body(kind),
+        }
+    }
+
+    /// The commands from the one containing `ip` out to the script's own, and
+    /// how many of them are inside what a command of a script file compiled: see
+    /// [`Link`].
+    fn nesting(&self, ip: usize) -> (Vec<usize>, usize) {
+        let mut path: Vec<usize> = self.innermost(ip).into_iter().collect();
+        while let Some((parent, _)) = path.last().and_then(|&at| self.recs[at].parent.as_ref()) {
+            path.push(*parent);
+        }
+        let compiled = path
+            .iter()
+            .rposition(|&at| {
+                matches!(
+                    self.recs[at].parent,
+                    Some((_, Link::Expression | Link::Body(_)))
+                )
+            })
+            .map_or(0, |at| at + 1);
+        (path, compiled)
+    }
+
+    /// The entries of a script file's commands for an error raised at `ip`.
+    fn direct(&self, ip: usize, depth: usize, out: &mut Vec<Entry>) {
+        let (path, compiled) = self.nesting(ip);
+        if compiled > 0 {
+            let hung = &self.recs[path[compiled - 1]];
+            let owner = &self.recs[path[compiled]];
+            // Lines count from the script the owner ran.
+            let start = hung.abs_line - hung.local;
+            let mut at = path[0];
+            let mut hidden = false;
+            loop {
+                let rec = &self.recs[at];
+                let mut entry = self.entry(rec, depth, hidden);
+                let inside = rec
+                    .outer
+                    .filter(|(parent, _)| path[..compiled].contains(parent));
+                if let Some((parent, kind)) = inside {
+                    entry.ctx = self.body(kind, entry.line);
+                    out.push(entry);
+                    at = parent;
+                    hidden = kind.of_try();
+                    continue;
+                }
+                entry.line = rec.abs_line - start;
+                entry.ctx = match (&hung.parent, rec.outer) {
+                    (_, Some((_, kind))) if kind != BodyKind::Proc => self.body(kind, entry.line),
+                    (Some((_, Link::Body(Some(label)))), _) => Ctx::Done {
+                        line: Some(match label.ends_with(" line") {
+                            true => format!("({label} {})", entry.line),
+                            false => format!("({label})"),
+                        }),
+                        stack: String::new(),
+                    },
+                    _ => Ctx::None,
+                };
+                out.push(entry);
+                break;
+            }
+            let mut entry = self.entry(owner, depth, owner.kind == Some(BodyKind::Try));
+            entry.line = owner.abs_line;
+            out.push(entry);
+        }
+        for &at in path.iter().skip(compiled + usize::from(compiled > 0)) {
+            let mut entry = self.entry(&self.recs[at], depth, false);
+            entry.line = self.recs[at].abs_line;
+            out.push(entry);
+        }
     }
 
     /// The innermost command whose ops include `ip`.
@@ -188,6 +317,12 @@ pub(crate) fn leave_lambda() {
     LAMBDAS.with(|l| {
         l.borrow_mut().pop();
     });
+}
+
+/// Exchange the lambdas running with `parked`, as the running native stack changes
+/// ([`crate::coro`]).
+pub(crate) fn exchange_lambdas(parked: &mut Vec<String>) {
+    LAMBDAS.with(|l| std::mem::swap(&mut *l.borrow_mut(), parked));
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -295,14 +430,13 @@ pub(crate) fn first_word(text: &str) -> &str {
 }
 
 /// The single line `Tcl_LogCommandInfo` allows a command's text: the first
-/// 150 characters, then an ellipsis.
+/// 150 bytes, then an ellipsis.
 fn clipped(text: &str) -> String {
     const LIMIT: usize = 150;
-    let mut it = text.char_indices();
-    match it.nth(LIMIT) {
-        Some((at, _)) => format!("{}...", &text[..at]),
-        None => text.to_string(),
+    if text.len() <= LIMIT {
+        return text.to_string();
     }
+    format!("{}...", &text[..text.floor_char_boundary(LIMIT)])
 }
 
 impl ErrInfo {
@@ -317,11 +451,14 @@ impl ErrInfo {
         chunk: &Chunk,
         failing: usize,
         started_inside: bool,
-        reraise: bool,
-        inline: bool,
+        direct: bool,
     ) {
+        use crate::compiler::ext;
+        let raised_by = |op: u16| matches!(chunk.ops.get(failing), Some(fusevm::Op::Extended(id, _)) if *id == op);
+        let reraise = raised_by(ext::RERAISE);
         let before = self.entries.len();
-        let mut tail = chain(vm, chunk, failing, started_inside);
+        let mut tail = chain(vm, chunk, failing, started_inside, direct);
+        let inline = raised_by(ext::SUBST) && !(direct && logged_by_itself(vm, chunk, failing));
         // A `finally` region took the error and is handing it on: what it took is
         // the preset, and the command that owns the region is the first entry.
         // `subst` is compiled in tclsh, so a command substitution failing inside
@@ -351,6 +488,13 @@ impl ErrInfo {
                 }
             }
         }
+        // A record handed on is at the line it says, not at the command that
+        // hands it on.
+        if before == 0 && self.suppress_first && self.line_hint > 0 {
+            if let Some(owner) = tail.first_mut().filter(|e| matches!(e.ctx, Ctx::Proc(_))) {
+                owner.line = self.line_hint;
+            }
+        }
         if tail.is_empty() {
             return;
         }
@@ -368,6 +512,21 @@ impl ErrInfo {
             }
         }
         self.entries.extend(tail);
+    }
+
+    /// Say what the command that ran the script the error came out of adds: the
+    /// whole line, without its indent.
+    pub(crate) fn label(&mut self, line: String) {
+        if let Some(last) = self
+            .entries
+            .last_mut()
+            .filter(|e| e.ctx == Ctx::Pending || e.ctx == Ctx::None)
+        {
+            last.ctx = Ctx::Done {
+                line: Some(line),
+                stack: String::new(),
+            };
+        }
     }
 
     /// Settle every entry still waiting for the command that ran its script,
@@ -419,12 +578,13 @@ impl ErrInfo {
             // The last entry's container was not left, unless what it was in is
             // a `try` clause: `try` is not logged, so its clause is the one thing
             // a region cutting here still reports.
-            let clause = matches!(
-                e.ctx,
-                Ctx::Body(
-                    BodyKind::TryBody | BodyKind::TryOn | BodyKind::TryTrap | BodyKind::TryFinally
-                )
-            );
+            let clause = match &e.ctx {
+                Ctx::Body(kind) => kind.of_try(),
+                Ctx::Done { line, .. } => line
+                    .as_ref()
+                    .is_some_and(|line| line.starts_with("(\"try\"")),
+                _ => false,
+            };
             if i + 1 == upto && !clause {
                 break;
             }
@@ -569,6 +729,52 @@ fn uplevel_target(text: &str, current: usize) -> Option<usize> {
     }
 }
 
+/// The record of an error raised by nothing that ran: the command `text`, which
+/// begins on `line`, would not parse.
+pub(crate) fn unparsed(text: &str, line: usize) -> ErrInfo {
+    ErrInfo {
+        entries: vec![Entry {
+            text: text.to_string(),
+            line,
+            ctx: Ctx::Pending,
+            depth: 0,
+            range: (0, 0),
+            kind: None,
+            hidden: false,
+            call: None,
+        }],
+        ..ErrInfo::default()
+    }
+}
+
+/// The record of an error raised because of another, whose `errorInfo` goes on
+/// from `info` and whose `-errorstack` goes on from `cause`'s.
+pub(crate) fn preset(info: String, cause: Option<&ErrInfo>) -> ErrInfo {
+    ErrInfo {
+        preset: Some(info),
+        stack_prefix: cause.map_or(String::new(), |c| c.stack(c.entries.len())),
+        ..ErrInfo::default()
+    }
+}
+
+/// The record of an exception that left a script file's command at `ip` of
+/// `chunk` without being an error.
+pub(crate) fn outermost(chunk: &Chunk, ip: usize) -> Option<ErrInfo> {
+    let mut entries = Vec::new();
+    lookup(chunk)?.direct(ip, 0, &mut entries);
+    Some(ErrInfo {
+        entries: vec![entries.pop()?],
+        ..ErrInfo::default()
+    })
+}
+
+/// Whether the command at `failing` is one of a script file's own, in the base
+/// frame of `vm`, rather than one tclsh compiled.
+fn logged_by_itself(vm: &VM, chunk: &Chunk, failing: usize) -> bool {
+    vm.frames.iter().all(|f| f.entry_ip.is_none())
+        && lookup(chunk).is_some_and(|map| map.nesting(failing).1 == 0)
+}
+
 /// What a nested evaluation's outermost command was contained by, from the
 /// command that ran it: the line tclsh adds and the `-errorstack` element.
 fn unit_context(command: &str, line: usize) -> Ctx {
@@ -610,7 +816,16 @@ fn unit_context(command: &str, line: usize) -> Ctx {
 /// The entries of the VM's frame stack for an error raised by the op at
 /// `failing`, innermost first. The last one belongs to the base frame and is
 /// [`Ctx::Pending`].
-pub(crate) fn chain(vm: &VM, chunk: &Chunk, failing: usize, started_inside: bool) -> Vec<Entry> {
+///
+/// `direct` says the base frame runs the commands of a script file, which are
+/// logged as [`Link`] describes.
+pub(crate) fn chain(
+    vm: &VM,
+    chunk: &Chunk,
+    failing: usize,
+    started_inside: bool,
+    direct: bool,
+) -> Vec<Entry> {
     let Some(map) = lookup(chunk) else {
         return Vec::new();
     };
@@ -628,29 +843,14 @@ pub(crate) fn chain(vm: &VM, chunk: &Chunk, failing: usize, started_inside: bool
         let mut hidden = false;
         loop {
             let rec = &map.recs[at];
-            let mut entry = Entry {
-                text: map.text(rec).to_string(),
-                line: rec.line,
-                ctx: Ctx::None,
-                depth,
-                range: (rec.start, rec.end),
-                kind: rec.kind,
-                hidden,
-                call: None,
-            };
+            let mut entry = map.entry(rec, depth, hidden);
             match rec.outer {
                 Some((parent, kind)) if parent < map.recs.len() => {
-                    entry.ctx = Ctx::Body(kind);
+                    entry.ctx = map.body(kind, entry.line);
                     out.push(entry);
                     at = parent;
                     // `try` is not logged; only what its clause was in.
-                    hidden = matches!(
-                        kind,
-                        BodyKind::TryBody
-                            | BodyKind::TryOn
-                            | BodyKind::TryTrap
-                            | BodyKind::TryFinally
-                    );
+                    hidden = kind.of_try();
                 }
                 _ => {
                     entry.ctx = ending;
@@ -666,24 +866,40 @@ pub(crate) fn chain(vm: &VM, chunk: &Chunk, failing: usize, started_inside: bool
         let Some(entry) = frame.entry_ip else {
             continue;
         };
+        let mut call = Vec::new();
         let ending = match proc_name(entry) {
             // A TclOO method body: its name carries the context line.
             Some(name) if name.contains(crate::oo::METHOD_PROC_PREFIX) => {
                 let at = name.find(crate::oo::METHOD_PROC_PREFIX).expect("checked");
                 Ctx::Method(name[at + crate::oo::METHOD_PROC_PREFIX.len()..].to_string())
             }
-            Some(name) if name.starts_with('\u{0}') => LAMBDAS
-                .with(|l| l.borrow().last().cloned())
-                .map_or(Ctx::None, Ctx::Lambda),
-            Some(name) => Ctx::Proc(name),
-            None => Ctx::None,
+            Some(name) if name.starts_with('\u{0}') => {
+                call = crate::cmd_info::call_words(vm, index);
+                LAMBDAS
+                    .with(|l| l.borrow().last().cloned())
+                    .map_or(Ctx::None, Ctx::Lambda)
+            }
+            // The procedure is named as the call named it.
+            name => {
+                call = crate::cmd_info::call_words(vm, index);
+                let called = call.first().filter(|word| !word.is_empty()).cloned();
+                let called = match &name {
+                    // An ensemble calls what a subcommand names by its full name.
+                    Some(name) if through_ensemble(&call, name) => Some(format!("::{name}")),
+                    _ => called.or(name),
+                };
+                match called {
+                    Some(name) => Ctx::Proc(name),
+                    None => Ctx::None,
+                }
+            }
         };
         let calls = matches!(ending, Ctx::Proc(_) | Ctx::Lambda(_));
         let before = out.len();
         container(ip, depth, ending, &mut out);
         if calls && out.len() > before {
             if let Some(last) = out.last_mut() {
-                last.call = Some(crate::list::join(&crate::cmd_info::call_words(vm, index)));
+                last.call = Some(crate::list::join(&call));
             }
         }
         // The frame a machine was started inside of returns past the end of the
@@ -694,11 +910,24 @@ pub(crate) fn chain(vm: &VM, chunk: &Chunk, failing: usize, started_inside: bool
         ip = frame.return_ip.saturating_sub(1);
         depth -= 1;
     }
-    container(ip, depth, Ctx::Pending, &mut out);
+    if direct {
+        map.direct(ip, depth, &mut out);
+    } else {
+        container(ip, depth, Ctx::Pending, &mut out);
+    }
     // `apply` runs a lambda as a procedure it defines and calls by a name of its
     // own; that call is not a command of the script.
     out.retain(|e| !e.text.starts_with("\u{0}apply"));
     out
+}
+
+/// Whether the call `words` reached the procedure `name` as a subcommand of an
+/// ensemble.
+fn through_ensemble(words: &[String], name: &str) -> bool {
+    use crate::cmd_namespace::tail;
+    let own = tail(name);
+    matches!(words, [command, sub, ..]
+        if name.contains("::") && tail(command) != own && own.starts_with(sub.as_str()))
 }
 
 /// The `INNER` element for an error whose failing command is `text` and whose
@@ -718,6 +947,8 @@ pub(crate) fn inner_of(text: &str, msg: &str, opts: &[(String, String)]) -> Stri
                 crate::list::join(&opts),
             ])
         }
+        "yield" => "yield".to_string(),
+        "yieldto" => "yieldToInvoke".to_string(),
         _ => {
             let words = crate::list::split(text.trim_end()).unwrap_or_default();
             let mut all = vec!["invokeStk1".to_string()];
@@ -750,6 +981,19 @@ pub(crate) struct Builder {
     texts: Vec<(Option<usize>, usize, usize)>,
     /// Which clause of the `try` being lowered the next body is.
     pub pending_try: Option<BodyKind>,
+    /// What the command being lowered calls its next body when an error leaves
+    /// it: the text in the parentheses, where one that ends in `line` is
+    /// followed by the number of the line that failed.
+    pub label: Option<String>,
+    /// The same for a `switch` arm that is evaluated rather than compiled.
+    pub arm: Option<String>,
+    arms: Vec<String>,
+    /// The bodies being lowered: the command each is a body of, and its label.
+    owners: Vec<(usize, Option<String>)>,
+    /// How many expressions enclose what is being lowered, and how many did
+    /// where each command in `open` began.
+    pub expressions: usize,
+    opened_in: Vec<usize>,
 }
 
 impl Builder {
@@ -786,6 +1030,17 @@ impl Builder {
         span: (usize, usize),
         kind: Option<BodyKind>,
     ) {
+        let parent = self.open.last().filter(|&&at| at != usize::MAX).map(|&at| {
+            let link = match self.owners.last() {
+                Some((owner, label)) if *owner == at => Link::Body(label.clone()),
+                _ if self.opened_in.last().is_some_and(|n| self.expressions > *n) => {
+                    Link::Expression
+                }
+                _ => Link::Word,
+            };
+            (at, link)
+        });
+        self.opened_in.push(self.expressions);
         let Some((Some(src), base, abs)) = self.texts.last().copied() else {
             self.open.push(usize::MAX);
             return;
@@ -799,12 +1054,15 @@ impl Builder {
             span,
             kind,
             outer: self.bodies.last().copied(),
+            parent,
+            local: line,
         });
         self.open.push(self.recs.len() - 1);
     }
 
     /// The command is lowered; its ops end before `end`.
     pub(crate) fn finish(&mut self, end: usize) {
+        self.opened_in.pop();
         if let Some(at) = self.open.pop() {
             if let Some(rec) = self.recs.get_mut(at) {
                 rec.end = end;
@@ -812,19 +1070,57 @@ impl Builder {
         }
     }
 
+    /// Whether the commands of a script lowered now are compiled as part of a
+    /// procedure: `in_proc`, unless an arm of a `switch` evaluates them from it.
+    pub(crate) fn in_proc(&self, in_proc: bool) -> bool {
+        in_proc
+            && !self
+                .bodies
+                .iter()
+                .rev()
+                .take_while(|(_, kind)| *kind != BodyKind::Proc)
+                .any(|(_, kind)| matches!(kind, BodyKind::Arm(_)))
+    }
+
     /// The line of the enclosing container a body whose word began on `word_line`
     /// of the script being lowered starts at: the container's own first line when
     /// the command owning the body makes one of it.
-    pub(crate) fn body_base(&self, word_line: usize) -> (usize, usize) {
-        let opens = self
+    pub(crate) fn body_base(&self, word_line: usize, in_proc: bool) -> (usize, usize) {
+        let kind = self
             .open
             .last()
             .and_then(|&at| self.recs.get(at))
-            .is_some_and(|r| r.kind.is_some_and(|k| k != BodyKind::Try));
+            .and_then(|r| r.kind);
+        let opens = match kind {
+            None | Some(BodyKind::Try) => false,
+            Some(BodyKind::Proc | BodyKind::NsEval) => true,
+            Some(_) => !self.in_proc(in_proc),
+        };
         let (base, abs) = self.texts.last().map_or((0, 0), |t| (t.1, t.2));
         let at = word_line.saturating_sub(1);
         // Absolute lines count straight through every body.
         (if opens { 0 } else { base + at }, abs + at)
+    }
+
+    /// An expression whose word begins on `line` of the script being lowered is
+    /// about to be: the substitutions in it count their lines from there. Answers
+    /// what [`Builder::leave_expression`] must be told.
+    pub(crate) fn enter_expression(&mut self, line: usize) -> usize {
+        let down = line.saturating_sub(1);
+        self.expressions += 1;
+        if let Some((_, base, abs)) = self.texts.last_mut() {
+            *base += down;
+            *abs += down;
+        }
+        down
+    }
+
+    pub(crate) fn leave_expression(&mut self, down: usize) {
+        self.expressions -= 1;
+        if let Some((_, base, abs)) = self.texts.last_mut() {
+            *base -= down;
+            *abs -= down;
+        }
     }
 
     /// A body of the command being lowered is about to be. Answers whether it
@@ -833,7 +1129,12 @@ impl Builder {
     /// Inside a procedure body tclsh compiles these commands, and a compiled
     /// body is not logged as a container; `in_proc` says so.
     pub(crate) fn enter_body(&mut self, in_proc: bool) -> bool {
-        let Some(&at) = self.open.last() else {
+        let owner = self.open.last().copied();
+        self.owners
+            .push((owner.unwrap_or(usize::MAX), self.label.take()));
+        let arm = self.arm.take();
+        let in_proc = self.in_proc(in_proc);
+        let Some(at) = owner else {
             return false;
         };
         match self.recs.get(at).and_then(|r| r.kind) {
@@ -843,7 +1144,14 @@ impl Builder {
                 self.bodies.push((usize::MAX, BodyKind::Proc));
                 true
             }
-            None => false,
+            None => match arm {
+                Some(label) => {
+                    self.bodies.push((at, BodyKind::Arm(self.arms.len())));
+                    self.arms.push(label);
+                    true
+                }
+                None => false,
+            },
             Some(BodyKind::NsEval) => {
                 self.bodies.push((at, BodyKind::NsEval));
                 true
@@ -864,6 +1172,7 @@ impl Builder {
     }
 
     pub(crate) fn leave_body(&mut self, pushed: bool) {
+        self.owners.pop();
         if pushed {
             self.bodies.pop();
         }
@@ -881,6 +1190,7 @@ impl Builder {
         CmdMap {
             recs,
             sources: self.sources,
+            arms: self.arms,
             folded: self.folded,
         }
     }
@@ -897,21 +1207,44 @@ pub(crate) fn region_of(chunk: &Chunk, ip: usize) -> (usize, usize) {
         .unwrap_or((0, 0))
 }
 
-/// Whether an error with this message, raised by the op at `ip`, was begun by
-/// an expression or a value conversion rather than by a command's own failure,
-/// which makes tclsh's first log entry "invoked from within" and not "while
-/// executing": a subexpression tclsh folded while compiling
-/// ([`Builder::folded`]), an expression that would not parse, or `format`
-/// converting its argument.
-pub(crate) fn begun_by_expression(chunk: &Chunk, ip: usize, msg: &str, command: &str) -> bool {
+/// Whether an error with this message, raised by the op at `ip` in the command
+/// `text`, was begun while tclsh compiled rather than by a command that ran,
+/// which makes its first log entry "invoked from within" and not "while
+/// executing": an expression that would not parse, a subexpression that was
+/// folded ([`Builder::folded`]), or a `format` of words written out, which
+/// `TclCompileFormatCmd` tries. A command that is logged by itself (`direct`)
+/// was not compiled.
+pub(crate) fn begun_by_expression(
+    vm: &VM,
+    chunk: &Chunk,
+    ip: usize,
+    msg: &str,
+    text: &str,
+    direct: bool,
+) -> bool {
+    if parsed_expression(msg).is_some() {
+        return true;
+    }
+    if direct && logged_by_itself(vm, chunk, ip) {
+        return false;
+    }
     let folded = lookup(chunk).is_some_and(|map| {
         map.folded
             .iter()
             .any(|&(start, end)| (start..end).contains(&ip))
     });
-    folded
-        || parsed_expression(msg).is_some()
-        || (command == "format" && msg.starts_with("expected integer but got"))
+    folded || (first_word(text) == "format" && written_out(text))
+}
+
+/// Whether the command `text` has no word to substitute.
+fn written_out(text: &str) -> bool {
+    crate::parser::parse(text).is_ok_and(|script| {
+        script
+            .commands
+            .iter()
+            .flat_map(|command| &command.words)
+            .all(|word| word.as_literal().is_some())
+    })
 }
 
 /// The expression an `expr` parse failure names: the message's second line says

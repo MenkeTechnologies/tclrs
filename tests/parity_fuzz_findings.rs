@@ -20,7 +20,7 @@
 //! the test runs the binary. Everything else goes through the library, which is
 //! cheaper and reports the same message.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const TCLRS: &str = env!("CARGO_BIN_EXE_tclrs");
@@ -1025,39 +1025,19 @@ fn unreachable_code_costs_nothing() {
 /// from 1 relative to the body's text; the compiler used that number, so an error
 /// inside `if {1} {f}` on line 3 was reported at line 1. tclsh reports the
 /// *top-level command's* line there and gives the position inside the body as a
-/// separate relative line (`("while" body line 2)`), which tclrs has no
-/// equivalent of — so the fix is to stop a body's own numbering from moving the
-/// reported line, not to make it absolute.
+/// separate relative line (`("while" body line 2)`) — so the fix is to stop a body's own numbering from moving the
+/// reported line, not to make it absolute. The whole report is compared.
 #[test]
 fn compile_time_errors_are_located_at_the_scripts_own_command() {
     let Some(tclsh) = tclsh() else {
         eprintln!("skipping: no tclsh 9.0.4 on PATH");
         return;
     };
-    let location = |program: &str| -> String {
+    let report = |binary: &Path, program: &str| -> String {
         let path = case_path(program, "loc");
         std::fs::write(&path, program).expect("write case");
-        let out = Command::new(TCLRS).arg(&path).output().expect("run tclrs");
-        String::from_utf8_lossy(&out.stderr)
-            .lines()
-            .find_map(|l| {
-                l.rfind("line ")
-                    .map(|i| l[i..].trim_end_matches(')').to_string())
-            })
-            .unwrap_or_default()
-    };
-    let reference_location = |program: &str| -> String {
-        let path = case_path(program, "loc-ref");
-        std::fs::write(&path, program).expect("write case");
-        let out = Command::new(&tclsh).arg(&path).output().expect("run tclsh");
-        String::from_utf8_lossy(&out.stderr)
-            .lines()
-            .filter_map(|l| {
-                l.rfind("line ")
-                    .map(|i| l[i..].trim_end_matches(')').to_string())
-            })
-            .next_back()
-            .unwrap_or_default()
+        let out = Command::new(binary).arg(&path).output().expect("run");
+        String::from_utf8_lossy(&out.stderr).into_owned()
     };
 
     // Every shape is checked against tclsh's own location rather than against a
@@ -1075,8 +1055,8 @@ fn compile_time_errors_are_located_at_the_scripts_own_command() {
         "puts a\nfor {set i 0} {$i < 1} {incr i} {\n  incr\n}\n",
     ] {
         assert_eq!(
-            location(program),
-            reference_location(program),
+            report(Path::new(TCLRS), program),
+            report(&tclsh, program),
             "{program:?}"
         );
     }

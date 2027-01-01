@@ -188,9 +188,19 @@ pub const CORPUS: &[Entry] = &[
         summary: "Begin the innermost loop's next iteration; in a `for`, its step still runs first.",
     },
     Entry {
+        name: "coroinject",
+        synopsis: "coroinject coroName cmd ?arg1 arg2 ...?",
+        summary: "Have a suspended coroutine run the command when it is next resumed, with the suspending command's name and the resumption value appended; its result replaces that value.",
+    },
+    Entry {
+        name: "coroprobe",
+        synopsis: "coroprobe coroName cmd ?arg1 arg2 ...?",
+        summary: "Run the command where a suspended coroutine stands, leaving it suspended, and answer its result.",
+    },
+    Entry {
         name: "coroutine",
         synopsis: "coroutine name cmd ?arg ...?",
-        summary: "Create a coroutine context — a second VM over the same chunk — running one of the script's procedures, and enter it.",
+        summary: "Run the command as a coroutine, on a stack of its own at the global level, until it first yields or ends; the name is then a command that resumes it.",
     },
     Entry {
         name: "dict",
@@ -713,7 +723,7 @@ pub const CORPUS: &[Entry] = &[
     Entry {
         name: "yieldto",
         synopsis: "yieldto command ?arg ...?",
-        summary: "Suspend and donate the resumer to another coroutine of the script, which is what makes the transfer symmetric rather than a queue.",
+        summary: "Suspend the running coroutine and have whoever resumed it run the command, whose result the resumption answers with. Resuming takes any number of arguments, which yieldto returns as a list.",
     },
 ];
 
@@ -1425,7 +1435,7 @@ const INFO_CORPUS: &[Entry] = &[
     Entry {
         name: "coroutine",
         synopsis: "info coroutine",
-        summary: "The name of the coroutine whose context is running, or the empty string outside one. The one `info` subcommand answered from the coroutine machinery rather than from the interpreter's tables.",
+        summary: "The qualified name of the running coroutine, or the empty string outside one.",
     },
     Entry {
         name: "default",

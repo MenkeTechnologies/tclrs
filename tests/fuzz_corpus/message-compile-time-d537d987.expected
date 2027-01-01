@@ -2,13 +2,13 @@
 # seed: 1   case: 00291   depth: 3   generator: scripts/fuzz/gen.tcl   shrink: 14 -> 4 lines in 3 round(s), 58/400 candidates checked
 # verdict: PASS	failed alike	
 # tclsh: 9.0.4
-# tclrs: tclrs 0.4.1
+# tclrs: tclrs 0.4.13
 # tclsh-status: 1
 # tclsh-stdout: 
 # tclsh-stderr: cannot use non-numeric string "abc" as left operand of "+"\n
 # tclrs-status: 1
 # tclrs-stdout: 
-# tclrs-stderr: cannot use non-numeric string "abc" as left operand of "+"\n
+# tclrs-stderr: cannot use non-numeric string "abc" as left operand of "+"\n    while executing\n"expr {"abc" + $w13}"\n    ("default" arm line 1)\n    invoked from within\n"switch -glob -- {hello world} {{} {catch {unset s1; puts [expr {255 != -7}]} m21; array set a22 {1 one 2 two}} {} {puts [string trimright -1 "x"]} def..."\n    (file "target/fuzz/work/record/driven.tcl" line 24)\n
 #
 # The case itself is the sibling .tcl file. It is run spliced into
 # scripts/fuzz/drive.tcl, which is what the captured output above is of.

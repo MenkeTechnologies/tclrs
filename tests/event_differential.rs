@@ -27,6 +27,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 const PROGRAMS: &[&str] = &[
+    // A coroutine suspends out of a script run in another frame.
+    "proc g {} {uplevel 1 {yield a}}\ncoroutine c g\nputs [c]",
+    "proc p {} {apply {{} {yield q}}}\nputs [coroutine c p]\nputs [c]",
+    // A write that stores what the variable already holds ends the wait.
+    "set done 0\nafter 1 {set done 0}\nvwait done\nputs $done",
+    "after 1 {set a(x) 1}\nvwait a(x)\nputs $a(x)",
+    // One pass runs every idle handler there was when it began.
+    "after idle {set x 1}\nafter idle {puts hi\nafter idle {puts later}}\nvwait x\nputs $x",
+    // An error nothing catches goes to `bgerror`, once the loop is idle.
+    "proc bgerror m {puts \"$m|$::errorInfo|$::errorCode\"}\nafter 0 {error bg}\nafter 0 {puts x}\nafter 5 {set d 1}\nvwait d\nputs ok",
+    "proc bgerror m {puts $m\nreturn -code break}\nafter 0 {error a}\nafter 0 {error b}\nafter 5 {set d 1}\nvwait d",
     // ── after: the handle and the registry ──
     "puts [after 100000 {puts never}]",
     "puts [after 100000 {puts never}]\nputs [after 100000 {puts never}]",
@@ -505,17 +516,6 @@ fn unreachable_scopes_are_refused() {
         // it — so a computed lambda is now the same answer tclsh gives, compared
         // against it in `PROGRAMS` above.
         // Its third element, the namespace its body runs in, is compared there too.
-        // A coroutine cannot suspend out of a script run in another frame: the
-        // script is a machine of its own, and `yield` would have to unwind the
-        // one that started it.
-        (
-            "proc g {} {uplevel 1 {yield a}}\ncoroutine c g\nputs [c]",
-            "yield inside a script run by \"eval\", \"uplevel\" or \"apply\" is not supported",
-        ),
-        (
-            "proc p {} {apply {{} {yield q}}}\ncoroutine c p\nputs [c]",
-            "yield inside a script run by \"eval\", \"uplevel\" or \"apply\" is not supported",
-        ),
         // The `info` subcommands that need machinery this frontend has none of.
         ("puts [info cmdcount]", "info cmdcount is not supported yet"),
         // `info library` compiles and runs, then raises tclsh's own message for an

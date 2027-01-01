@@ -2,13 +2,13 @@
 # seed: 1   case: 00299   depth: 3   generator: scripts/fuzz/gen.tcl   shrink: 26 -> 3 lines in 3 round(s), 50/400 candidates checked
 # verdict: PASS	failed alike	
 # tclsh: 9.0.4
-# tclrs: tclrs 0.4.1
+# tclrs: tclrs 0.4.13
 # tclsh-status: 1
 # tclsh-stdout: m:4\n
 # tclsh-stderr: unmatched open brace in list\n
 # tclrs-status: 1
 # tclrs-stdout: m:4\n
-# tclrs-stderr: unmatched open brace in list\n
+# tclrs-stderr: unmatched open brace in list\n    while executing\n"lindex "\\{" 0"\n    ("foreach" body line 1)\n    invoked from within\n"foreach {e10 e11} 3.0 {catch {incr s3 4} m12; puts m:$m12; puts [lindex "\\{" 0]}"\n    (file "target/fuzz/work/record/driven.tcl" line 23)\n
 #
 # The case itself is the sibling .tcl file. It is run spliced into
 # scripts/fuzz/drive.tcl, which is what the captured output above is of.

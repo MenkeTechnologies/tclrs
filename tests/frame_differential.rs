@@ -398,30 +398,16 @@ fn a_write_through_a_nested_script_is_visible_immediately() {
     assert_eq!(outcome.output, "during: 2\nafter: 3\nresult: 3\n");
 }
 
-/// `yield` inside a script run by `eval`, `uplevel` or `apply` is refused, and
-/// says why.
-///
-/// tclsh suspends the coroutine from inside the nested script and resumes into
-/// the middle of it. Here the nested script runs a machine of its own, several
-/// Rust frames below the VM that would have to park, and that VM saves only its
-/// own state — so resuming could not come back to where the script left off.
-///
-/// The refusal is the point of the test. Approximating it would lose whatever
-/// the nested script had set, silently, at a yield; and the message has to be
-/// this one rather than the reference interpreter's `can only be called in a
-/// coroutine`, which would be false — the yield *is* in a coroutine.
+/// `yield` inside a script run by `eval` suspends the coroutine from there, and
+/// resumes into the middle of it.
 #[test]
-fn a_yield_inside_a_nested_script_is_refused_and_says_why() {
-    let err =
-        tclrs::eval("proc gen {} {eval {yield first}\nreturn done}\ncoroutine c gen\nputs [c]")
-            .expect_err("a yield inside an eval should be refused");
-    assert!(
-        err.contains(
-            "yield inside a script run by \"eval\", \"uplevel\" or \"apply\" is not \
-                      supported"
-        ),
-        "got {err:?}"
-    );
+fn a_yield_inside_a_nested_script_resumes_into_it() {
+    let outcome = tclrs::eval(
+        "proc gen {} {eval {set x [yield first]\nyield <$x>}\nreturn done$x}\n\
+         puts [coroutine c gen]\nputs [c in]\nputs [c]",
+    )
+    .expect("a yield inside an eval");
+    assert_eq!(outcome.output, "first\n<in>\ndonein\n");
 
     // Outside a coroutine the message stays the reference interpreter's, which
     // `tests/coroutine_differential.rs` compares against tclsh.

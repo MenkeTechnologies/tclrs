@@ -2,13 +2,13 @@
 # seed: 1   case: 00282   depth: 3   generator: scripts/fuzz/gen.tcl   shrink: 25 -> 5 lines in 3 round(s), 81/400 candidates checked
 # verdict: PASS	failed alike	
 # tclsh: 9.0.4
-# tclrs: tclrs 0.4.1
+# tclrs: tclrs 0.4.13
 # tclsh-status: 1
 # tclsh-stdout: hellohello\n
 # tclsh-stderr: cannot use floating-point value "1.0" as left operand of "%"\n
 # tclrs-status: 1
 # tclrs-stdout: hellohello\n
-# tclrs-stderr: cannot use floating-point value "1.0" as left operand of "%"\n
+# tclrs-stderr: cannot use floating-point value "1.0" as left operand of "%"\n    while executing\n"if {$s2 >= 5} {foreach e27 {} {unset m12}; foreach e28 "x" {error -1; set v29 [expr {$s2 & 1}]}} elseif {"1.0" % "9"} {foreach e30 0.1 {set d31 [dict ..."\n    (file "target/fuzz/work/record/driven.tcl" line 24)\n
 #
 # The case itself is the sibling .tcl file. It is run spliced into
 # scripts/fuzz/drive.tcl, which is what the captured output above is of.

@@ -1,354 +1,653 @@
-//! `coroutine`, `yield`, `yieldto` and `info coroutine`.
+//! `coroutine`, `yield`, `yieldto`, `coroinject`, `coroprobe` and `info
+//! coroutine`.
 //!
-//! ## How a Tcl coroutine maps onto fusevm's scheduler
+//! ## A coroutine is an evaluation with a stack of its own
 //!
-//! fusevm's `sched` module is a cooperative green-thread scheduler built for
-//! Go: each goroutine is its own [`VM`] over the shared program `Chunk`, and a
-//! goroutine op raises a `SchedReq`, halts its VM, and lets the driver service
-//! the request and resume whichever VM should run next. The op has already
-//! advanced `ip` when it halts, so a resumed VM continues *past* it and the
-//! driver delivers the op's result by pushing onto that VM's stack.
+//! A nested evaluation here — `eval`, `uplevel`, a TclOO method, a procedure of
+//! another chunk — is a VM run from inside an op handler of the VM that asked
+//! for it, so what a `yield` has to suspend is a stretch of the *host* stack and
+//! not one VM. Each coroutine therefore runs on a native stack
+//! ([`corosensei`]), as tclsh runs each on an execution environment of its own
+//! (`Tcl_ExecEnv`, `generic/tclExecute.c`), and every command behaves inside one
+//! exactly as it does outside: suspending is switching stacks, and a switch
+//! looks to both sides like a nested evaluation that took a while.
 //!
-//! A Tcl coroutine is the same shape, and this module reuses that mechanism
-//! rather than the `Scheduler` type built on it:
+//! * `coroutine name cmd ?arg…?` evaluates `cmd ?arg…?` on a fresh stack at the
+//!   global level, and answers with the first value it yields — or its result,
+//!   when it ends without yielding.
+//! * `yield` switches back to whoever resumed the coroutine. The chunk that is
+//!   suspended wrote its variables back first and takes them up again when it is
+//!   resumed, which is the exchange every nested evaluation makes, so globals
+//!   are one set whichever side runs.
+//! * `yieldto cmd ?arg…?` suspends and has the *resumer* run the command, whose
+//!   result is then what the resumption answers.
 //!
-//! * **A coroutine is a VM.** `coroutine name cmd ?arg…?` builds a fresh `VM`
-//!   over the same chunk and positions it at `cmd`'s sub entry with the actual
-//!   arguments below a frame whose `return_ip` is one past the last op — the
-//!   same positioning `Scheduler::position_goroutine` performs — so the body
-//!   returning ends that VM's `run()`.
-//! * **Suspending is halting.** [`ext::CORO_YIELD`] stashes a `Request` and
-//!   calls `VM::request_halt`, exactly as `Op::ChanRecv` stashes a `SchedReq`.
-//!   The driver in [`crate::runtime`] reads the request after `run()` returns,
-//!   pushes the yielded value onto the *resumer's* stack, and runs the resumer.
-//! * **Resuming is pushing a value and calling `run()` again.** The suspended
-//!   VM's `ip` already points past its `yield`, so `clear_halt()` plus a value
-//!   on its stack continues the body with that value as the `yield`'s result.
-//!
-//! Two things Tcl needs are not in the Go model and are supplied here.
-//!
-//! * **Control transfer is symmetric, not a run queue.** Go picks the next
-//!   goroutine off a FIFO; Tcl names the successor. Each context records the
-//!   `resumer` to return to, `yield` hands control back to it, and `yieldto`
-//!   *donates* it to the target — which is why the value of a `[c]` that ends
-//!   in `yieldto d` is whatever `d` eventually produces.
-//! * **One global table, not one per VM.** Goroutines share a heap through the
-//!   frontend, but `VM::globals` is per-VM, and Tcl coroutines see the
-//!   interpreter's globals (and the arrays that live in them). The driver owns
-//!   the table and moves it into whichever VM is about to run; because exactly
-//!   one VM runs at a time, that is not a copy and not a race.
-//!
-//! ## What is refused
-//!
-//! `coroutine` is a compile-time command here: the name it creates has to be
-//! known to every call site, and the body has to be a procedure this script
-//! defines, because fusevm resolves `Op::Call` through the chunk's sub table.
-//! So the name and the command are literals, the command is one of the
-//! script's own procedures, and the `coroutine` command itself appears where
-//! [`prescan`] can see it. `yieldto` cedes control to a *coroutine* of this
-//! script; ceding it to an arbitrary command would have to evaluate that
-//! command in the resumer's context, which this frontend cannot do, so it is
-//! refused rather than approximated.
+//! What the interpreter keeps about the evaluations in progress — the call
+//! levels, the views of procedure frames, the method contexts — is a stack that
+//! belongs to one native stack, and is exchanged with it (`Stacks`).
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
+use corosensei::stack::DefaultStack;
+use corosensei::{Coroutine, CoroutineResult, Yielder};
 use fusevm::{Op, Value, VM};
 
+use crate::cmd_namespace::{parent_of, resolve};
 use crate::compiler::{ext, CompileError, Compiler};
-use crate::parser::{Part, Script, Word};
-use crate::runtime::to_tcl_string;
+use crate::levels::Site;
+use crate::parser::Word;
+use crate::runtime::{to_tcl_string, Shared, State, TclError, RECOMMENDED_STACK};
 
-/// What a coroutine op asks the driver to do. The op stashes one of these and
-/// halts; [`crate::runtime`] services it and decides which VM runs next.
-#[derive(Debug)]
-pub(crate) enum Request {
-    /// `coroutine name command ?arg…?` — create the context and enter it.
-    Create {
-        name: String,
-        command: String,
-        args: Vec<Value>,
-    },
-    /// `name ?arg…?` — resume a suspended coroutine.
-    Resume { name: String, args: Vec<Value> },
-    /// `yield ?value?` — suspend, handing `value` back to the resumer.
+/// How a coroutine is suspended, which decides what resuming it may pass in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Park {
+    Running,
+    /// By `yield`, which takes at most one resumption value.
+    AtYield,
+    /// By `yieldto`, whose value is the whole resumption argument list.
+    AtYieldTo,
+}
+
+/// What the interpreter knows of one live coroutine.
+struct Coro {
+    /// The command's qualified name; `None` once the command was deleted while
+    /// the body ran.
+    name: Option<String>,
+    park: Park,
+    /// The commands `coroinject` left to run when the coroutine is resumed.
+    injected: Vec<Vec<Value>>,
+}
+
+/// The coroutines of one interpreter.
+#[derive(Default)]
+pub(crate) struct Coros {
+    by_name: HashMap<String, u64>,
+    all: HashMap<u64, Coro>,
+}
+
+impl Coros {
+    /// The command `old` is now `new`.
+    pub(crate) fn renamed(&mut self, old: &str, new: &str) {
+        if let Some(id) = self.by_name.remove(old) {
+            self.by_name.insert(new.to_string(), id);
+            if let Some(coro) = self.all.get_mut(&id) {
+                coro.name = Some(new.to_string());
+            }
+        }
+    }
+}
+
+/// What a resumer hands a suspended coroutine.
+enum Input {
+    /// The value the suspended command answers with.
+    Resume(Value),
+    /// `coroprobe`: run a command where the coroutine stands and suspend again.
+    Probe(Vec<Value>),
+}
+
+/// What a coroutine hands its resumer when it suspends.
+enum Output {
     Yield(Value),
-    /// `yieldto name ?arg…?` — suspend, giving the resumer to `name`.
-    YieldTo { name: String, args: Vec<Value> },
+    /// `yieldto`: the command the resumer is to run, and the namespace the
+    /// `yieldto` was written in.
+    YieldTo(Vec<Value>, String),
+    Probed(Result<Value, TclError>),
+}
+
+type Body = Coroutine<Input, Output, Result<Value, TclError>, DefaultStack>;
+
+/// The interpreter's per-stack state while another stack runs.
+#[derive(Default)]
+struct Stacks {
+    levels: crate::levels::Runs,
+    lambdas: Vec<String>,
+    methods: crate::oo::MethodCalls,
+    state: crate::runtime::StateStacks,
+}
+
+impl Stacks {
+    fn exchange(&mut self, interp: &Shared) {
+        crate::levels::exchange(&mut self.levels);
+        crate::errinfo::exchange_lambdas(&mut self.lambdas);
+        crate::oo::exchange_method_calls(&mut self.methods);
+        // A panic on its way out may have poisoned the lock; the interpreter is
+        // gone then.
+        if let Ok(mut state) = interp.lock() {
+            state.exchange_stacks(&mut self.state);
+        }
+    }
+}
+
+/// A coroutine that is not running.
+struct Parked {
+    /// Never dropped by the thread ending: unwinding a suspended stack runs
+    /// destructors that need thread-locals which may already be gone.
+    body: ManuallyDrop<Body>,
+    yielder: *const Yielder<Input, Output>,
+    stacks: Stacks,
+}
+
+/// A coroutine that is running: resumed, and not suspended since.
+struct Active {
+    id: u64,
+    yielder: *const Yielder<Input, Output>,
+    /// How many commands that cannot be suspended are waiting on the running
+    /// code — see [`unsuspendable`].
+    busy: usize,
+}
+
+thread_local! {
+    static PARKED: RefCell<HashMap<u64, Parked>> = RefCell::new(HashMap::new());
+    /// The coroutines resumed from one another, innermost last.
+    static ACTIVE: RefCell<Vec<Active>> = const { RefCell::new(Vec::new()) };
+    /// The stacks of finished coroutines, for the next ones.
+    static STACKS: RefCell<Vec<DefaultStack>> = const { RefCell::new(Vec::new()) };
+}
+
+/// How many stacks of finished coroutines are kept.
+const SPARE_STACKS: usize = 16;
+
+fn lock(interp: &Shared) -> std::sync::MutexGuard<'_, State> {
+    interp.lock().expect("interpreter lock")
+}
+
+fn coded(msg: impl Into<String>, code: &str) -> TclError {
+    TclError {
+        errorcode: Some(code.to_string()),
+        ..TclError::plain(msg)
+    }
+}
+
+fn empty() -> Value {
+    Value::Str(Arc::new(String::new()))
+}
+
+/// Run `body`, which starts scripts of its own from a command that tclsh
+/// evaluates on the C stack — `lsort -command`, a trace, the event loop — where
+/// a `yield` is refused.
+pub(crate) fn unsuspendable<T>(body: impl FnOnce() -> T) -> T {
+    let shift = |by: isize| {
+        ACTIVE.with(|a| {
+            if let Some(active) = a.borrow_mut().last_mut() {
+                active.busy = active.busy.wrapping_add_signed(by);
+            }
+        })
+    };
+    shift(1);
+    let out = body();
+    shift(-1);
+    out
+}
+
+// ── switching ────────────────────────────────────────────────────────────
+
+/// Puts the resumer's state back when its `resume` ends, by return or by panic.
+struct Resumed<'a> {
+    interp: &'a Shared,
+    parked: &'a mut Parked,
+}
+
+impl Drop for Resumed<'_> {
+    fn drop(&mut self) {
+        if let Some(active) = ACTIVE.with(|a| a.borrow_mut().pop()) {
+            self.parked.yielder = active.yielder;
+        }
+        self.parked.stacks.exchange(self.interp);
+    }
+}
+
+/// Run `parked`, the coroutine `id`, until it suspends or ends.
+fn switch(
+    interp: &Shared,
+    id: u64,
+    parked: &mut Parked,
+    input: Input,
+) -> CoroutineResult<Output, Result<Value, TclError>> {
+    parked.stacks.exchange(interp);
+    ACTIVE.with(|a| {
+        a.borrow_mut().push(Active {
+            id,
+            yielder: parked.yielder,
+            busy: 0,
+        })
+    });
+    let resumed = Resumed { interp, parked };
+    resumed.parked.body.resume(input)
+}
+
+/// Resume the coroutine `id`, which is not running, and see to what it answers
+/// with. `vm` is the one whose command this is.
+fn run(interp: &Shared, vm: &mut VM, id: u64, input: Input) -> Result<Value, TclError> {
+    let mut parked = PARKED
+        .with(|p| p.borrow_mut().remove(&id))
+        .expect("a suspended coroutine has a stack");
+    let outcome = crate::runtime::with_written_back(interp, vm, |interp| {
+        switch(interp, id, &mut parked, input)
+    });
+    let output = match outcome {
+        CoroutineResult::Return(result) => {
+            forget(interp, id);
+            let stack = ManuallyDrop::into_inner(parked.body).into_stack();
+            STACKS.with(|s| {
+                let mut spare = s.borrow_mut();
+                if spare.len() < SPARE_STACKS {
+                    spare.push(stack);
+                }
+            });
+            return result;
+        }
+        CoroutineResult::Yield(output) => output,
+    };
+    PARKED.with(|p| p.borrow_mut().insert(id, parked));
+    // Its command was deleted while it ran, so nothing can resume it.
+    let orphan = lock(interp)
+        .coros
+        .all
+        .get(&id)
+        .is_none_or(|coro| coro.name.is_none());
+    if orphan {
+        delete(interp, id);
+    }
+    match output {
+        Output::Yield(value) => Ok(value),
+        Output::Probed(result) => result,
+        Output::YieldTo(words, ns) => crate::procs::call_in_place(interp, vm, &words, &ns),
+    }
+}
+
+/// Take the coroutine `id` and its command away from the interpreter.
+fn forget(interp: &Shared, id: u64) {
+    let mut state = lock(interp);
+    let name = state.coros.all.remove(&id).and_then(|coro| coro.name);
+    if let Some(name) = name {
+        if state.coros.by_name.get(&name) == Some(&id) {
+            state.coros.by_name.remove(&name);
+            state.ns.forget_command(&name);
+        }
+    }
+}
+
+/// Delete the coroutine `id`: its stack unwinds without any handler of the
+/// script running, as `RewindCoroutine` has it. A running one goes on to its
+/// end, or to the next time it suspends.
+fn delete(interp: &Shared, id: u64) {
+    let Some(mut parked) = PARKED.with(|p| p.borrow_mut().remove(&id)) else {
+        if let Some(coro) = lock(interp).coros.all.get_mut(&id) {
+            coro.name = None;
+        }
+        return;
+    };
+    lock(interp).coros.all.remove(&id);
+    // Unwinding is a panic of its own, and a second one aborts the process.
+    if std::thread::panicking() {
+        return;
+    }
+    parked.stacks.exchange(interp);
+    // SAFETY: `parked` is dropped right after, and its `body` only here.
+    unsafe { ManuallyDrop::drop(&mut parked.body) };
+    parked.stacks.exchange(interp);
+}
+
+/// Delete the coroutines whose commands are gone: renamed to nothing, or deleted
+/// with their namespace.
+pub(crate) fn reap(interp: &Shared) {
+    let doomed: Vec<u64> = {
+        let mut state = lock(interp);
+        let State { coros, ns, .. } = &mut *state;
+        let gone: Vec<String> = coros
+            .by_name
+            .keys()
+            .filter(|name| ns.command(name).is_none())
+            .cloned()
+            .collect();
+        gone.iter()
+            .filter_map(|name| coros.by_name.remove(name))
+            .collect()
+    };
+    for id in doomed {
+        delete(interp, id);
+    }
+}
+
+/// Delete the coroutine whose command is `fqn`, which something else is about to
+/// take the name of.
+pub(crate) fn displace(interp: &Shared, fqn: &str) {
+    let id = lock(interp).coros.by_name.remove(fqn);
+    if let Some(id) = id {
+        delete(interp, id);
+    }
+}
+
+/// Delete every coroutine of an interpreter that is going away.
+pub(crate) fn delete_all(interp: &Shared) {
+    let Ok(mut state) = interp.lock() else {
+        return;
+    };
+    let ids: Vec<u64> = state.coros.all.keys().copied().collect();
+    state.coros.by_name.clear();
+    drop(state);
+    for id in ids {
+        delete(interp, id);
+    }
+}
+
+// ── the commands ─────────────────────────────────────────────────────────
+
+/// The coroutine the command `name`, written in namespace `ns`, reaches.
+fn find(state: &State, ns: &str, name: &str) -> Option<u64> {
+    if state.coros.by_name.is_empty() {
+        return None;
+    }
+    let fqn = crate::cmd_namespace::which_command(&state.ns, ns, name)?;
+    let origin = state.ns.command(&fqn).map_or(&fqn, |entry| &entry.origin);
+    state.coros.by_name.get(origin).copied()
+}
+
+/// Resume the coroutine `name` when it names one; `None` when it does not.
+pub(crate) fn try_resume(
+    interp: &Shared,
+    vm: &mut VM,
+    name: &str,
+    ns: Option<&str>,
+    args: &[Value],
+) -> Option<Result<Value, TclError>> {
+    let (id, park) = {
+        let state = lock(interp);
+        let id = find(&state, ns.unwrap_or("::"), name)?;
+        (id, state.coros.all.get(&id)?.park)
+    };
+    let value = match (park, args) {
+        (Park::Running, _) => {
+            return Some(Err(coded(
+                format!("coroutine \"{name}\" is already running"),
+                "TCL COROUTINE BUSY",
+            )))
+        }
+        (Park::AtYieldTo, args) => {
+            let words: Vec<String> = args.iter().map(to_tcl_string).collect();
+            Value::Str(Arc::new(crate::list::join(&words)))
+        }
+        (Park::AtYield, []) => empty(),
+        (Park::AtYield, [value]) => value.clone(),
+        (Park::AtYield, _) => {
+            return Some(Err(coded(
+                format!("wrong # args: should be \"{name} ?arg?\""),
+                "TCL WRONGARGS",
+            )))
+        }
+    };
+    Some(run(interp, vm, id, Input::Resume(value)))
+}
+
+/// `coroutine name cmd ?arg …?`.
+fn create(interp: &Shared, vm: &mut VM, here: &str, words: Vec<Value>) -> Result<Value, TclError> {
+    let name = to_tcl_string(&words[0]);
+    let fqn = resolve(here, &name);
+    let parent = parent_of(&fqn);
+    if !lock(interp).ns.exists(&parent) {
+        return Err(coded(
+            format!("can't create procedure \"{name}\": unknown namespace"),
+            "TCL LOOKUP NAMESPACE",
+        ));
+    }
+    // `Tcl_NRCreateCommand` deletes whatever the name stood for.
+    displace(interp, &fqn);
+    crate::oo::rename_away(interp, vm, &fqn);
+
+    let stack = match STACKS.with(|s| s.borrow_mut().pop()) {
+        Some(stack) => stack,
+        None => DefaultStack::new(RECOMMENDED_STACK)
+            .map_err(|e| TclError::plain(format!("can't create coroutine stack: {e}")))?,
+    };
+    let command: Vec<String> = words[1..].iter().map(to_tcl_string).collect();
+    let id = crate::levels::serial();
+    let ns = {
+        let mut state = lock(interp);
+        state.commands.remove(crate::cmd_namespace::store_key(&fqn));
+        // The command resolves from the namespace `coroutine` was called in, and
+        // runs at the global level, where a bare name is a global variable.
+        let scoped = crate::cmd_namespace::which_command(&state.ns, here, &command[0])
+            .is_some_and(|fqn| parent_of(&fqn) != "::");
+        state.ns.define(&fqn);
+        if crate::names::is_command(crate::cmd_namespace::store_key(&fqn)) {
+            state.ns.replace_builtin(&fqn);
+        }
+        state.coros.by_name.insert(fqn.clone(), id);
+        state.coros.all.insert(
+            id,
+            Coro {
+                name: Some(fqn),
+                park: Park::Running,
+                injected: Vec::new(),
+            },
+        );
+        match scoped {
+            true => here.to_string(),
+            false => "::".to_string(),
+        }
+    };
+    let shared = Arc::clone(interp);
+    let body = Coroutine::with_stack(stack, move |yielder: &Yielder<Input, Output>, _| {
+        ACTIVE.with(|a| {
+            a.borrow_mut()
+                .last_mut()
+                .expect("the coroutine being started is active")
+                .yielder = yielder
+        });
+        let site = Site { ns, ..Site::root() };
+        crate::runtime::run_source_at(&shared, &crate::list::join(&command), site)
+    });
+    let parked = Parked {
+        body: ManuallyDrop::new(body),
+        yielder: std::ptr::null(),
+        stacks: Stacks::default(),
+    };
+    PARKED.with(|p| p.borrow_mut().insert(id, parked));
+    run(interp, vm, id, Input::Resume(empty()))
+}
+
+/// Suspend the running coroutine with `output`; the answer is the value it is
+/// resumed with. `command` is `yield` or `yieldto`.
+fn suspend(interp: &Shared, vm: &mut VM, command: &str, output: Output) -> Result<Value, TclError> {
+    let Some((id, yielder, busy)) = ACTIVE.with(|a| {
+        a.borrow()
+            .last()
+            .map(|active| (active.id, active.yielder, active.busy))
+    }) else {
+        return Err(coded(
+            format!("{command} can only be called in a coroutine"),
+            "TCL COROUTINE ILLEGAL_YIELD",
+        ));
+    };
+    if busy > 0 {
+        return Err(coded(
+            "cannot yield: C stack busy",
+            "TCL COROUTINE CANT_YIELD",
+        ));
+    }
+    let park = |to: Park| {
+        if let Some(coro) = lock(interp).coros.all.get_mut(&id) {
+            coro.park = to;
+        }
+    };
+    let at = match command {
+        "yield" => Park::AtYield,
+        _ => Park::AtYieldTo,
+    };
+    let mut output = output;
+    let mut value = loop {
+        park(at);
+        let input = crate::runtime::with_written_back(interp, vm, |_| {
+            // SAFETY: the yielder lives as long as the coroutine's stack, which
+            // is the one this runs on.
+            unsafe { &*yielder }.suspend(output)
+        });
+        park(Park::Running);
+        match input {
+            Input::Resume(value) => break value,
+            Input::Probe(words) => {
+                output = Output::Probed(unsuspendable(|| {
+                    crate::procs::call_in_place(interp, vm, &words, "::")
+                }))
+            }
+        }
+    };
+    // The last command injected runs first, and each one's result is what the
+    // next is told the resumption value is.
+    loop {
+        let injected = lock(interp)
+            .coros
+            .all
+            .get_mut(&id)
+            .and_then(|coro| coro.injected.pop());
+        let Some(mut words) = injected else {
+            return Ok(value);
+        };
+        words.push(Value::Str(Arc::new(command.to_string())));
+        words.push(value);
+        value = crate::procs::call_in_place(interp, vm, &words, "::")?;
+    }
+}
+
+/// The coroutine `coroinject` or `coroprobe` names, which has to be suspended.
+/// `verb` is what the command would do to it.
+fn suspended(interp: &Shared, here: &str, name: &str, verb: &str) -> Result<u64, TclError> {
+    let state = lock(interp);
+    let code = format!("TCL LOOKUP COROUTINE {}", crate::list::join(&[name]));
+    let id = find(&state, here, name)
+        .ok_or_else(|| coded(format!("can only {verb} a coroutine"), &code))?;
+    match state.coros.all.get(&id) {
+        Some(coro) if coro.park != Park::Running => Ok(id),
+        _ => Err(coded(
+            format!("can only {verb} a suspended coroutine"),
+            "TCL COROUTINE ACTIVE",
+        )),
+    }
 }
 
 /// Whether `id` is one of this module's extension ops.
 pub(crate) fn is_op(id: u16) -> bool {
-    (ext::CORO_CREATE..=ext::CORO_INFO).contains(&id)
+    (ext::CORO_BASE..ext::CORO_END).contains(&id)
 }
 
-/// Run a coroutine op. `current` is the name of the coroutine whose VM is
-/// running, which only `info coroutine` needs; every other op returns the
-/// request the driver is to service, and the caller halts the VM.
-pub(crate) fn extension(vm: &mut VM, id: u16, arg: u8, current: Option<&str>) -> Option<Request> {
-    match id {
-        ext::CORO_INFO => {
-            let name = match current {
-                Some(name) => format!("::{name}"),
-                None => String::new(),
-            };
-            vm.push(Value::Str(Arc::new(name)));
-            None
+/// Run a coroutine op: `argc` words, and under them the namespace the command was
+/// written in. Every op leaves one value.
+pub(crate) fn extension(interp: &Shared, vm: &mut VM, id: u16, argc: u8) -> Result<(), TclError> {
+    let mut words: Vec<Value> = (0..argc).map(|_| vm.pop()).collect();
+    words.reverse();
+    let here = match id {
+        ext::CORO_INFO => String::new(),
+        _ => crate::oo::current_ns(interp, &to_tcl_string(&vm.pop())),
+    };
+    let result = match id {
+        ext::CORO_CREATE => create(interp, vm, &here, words)?,
+        ext::CORO_YIELD => {
+            let value = words.pop().unwrap_or_else(empty);
+            suspend(interp, vm, "yield", Output::Yield(value))?
         }
-        ext::CORO_CREATE => {
-            let command = to_tcl_string(&vm.pop());
-            let name = to_tcl_string(&vm.pop());
-            Some(Request::Create {
-                name,
-                command,
-                args: pop_args(vm, arg),
-            })
+        ext::CORO_YIELDTO => suspend(interp, vm, "yieldto", Output::YieldTo(words, here))?,
+        ext::CORO_INJECT => {
+            let target = suspended(
+                interp,
+                &here,
+                &to_tcl_string(&words[0]),
+                "inject a command into",
+            )?;
+            if let Some(coro) = lock(interp).coros.all.get_mut(&target) {
+                coro.injected.push(words.split_off(1));
+            }
+            empty()
         }
-        ext::CORO_RESUME => {
-            let name = to_tcl_string(&vm.pop());
-            Some(Request::Resume {
-                name,
-                args: pop_args(vm, arg),
-            })
+        ext::CORO_PROBE => {
+            let target = suspended(
+                interp,
+                &here,
+                &to_tcl_string(&words[0]),
+                "inject a probe command into",
+            )?;
+            run(interp, vm, target, Input::Probe(words.split_off(1)))?
         }
-        ext::CORO_YIELD => Some(Request::Yield(vm.pop())),
-        // The target is pushed first here, since a `yieldto` may name its
-        // target with a word to evaluate and Tcl evaluates words left to right.
         _ => {
-            let args = pop_args(vm, arg);
-            Some(Request::YieldTo {
-                name: to_tcl_string(&vm.pop()),
-                args,
-            })
+            let running = ACTIVE.with(|a| a.borrow().last().map(|active| active.id));
+            let name = running
+                .and_then(|id| lock(interp).coros.all.get(&id)?.name.clone())
+                .unwrap_or_default();
+            Value::Str(Arc::new(name))
         }
-    }
-}
-
-/// Pop `count` arguments, restoring the order the call site pushed them in.
-fn pop_args(vm: &mut VM, count: u8) -> Vec<Value> {
-    let mut args = Vec::with_capacity(count as usize);
-    for _ in 0..count {
-        args.push(vm.pop());
-    }
-    args.reverse();
-    args
-}
-
-/// Collect the names of every coroutine the script creates, before anything is
-/// compiled, so a call to one may appear before the `coroutine` command that
-/// creates it — a procedure defined earlier may resume a coroutine created
-/// later, which is the ordinary generator shape.
-///
-/// The walk covers the script's own commands and the command substitutions
-/// inside them, at any depth: `coroutine j1 j [coroutine j2 j …]` creates both.
-/// It deliberately does not descend into bodies, which may run any number of
-/// times; the compiler refuses a `coroutine` command there for the same reason.
-pub fn prescan(coros: &mut HashSet<String>, script: &Script) {
-    for cmd in &script.commands {
-        if cmd.words.first().and_then(Word::as_literal) == Some("coroutine") {
-            if let Some(name) = cmd.words.get(1).and_then(Word::as_literal) {
-                coros.insert(name.to_string());
-            }
-        }
-        for word in &cmd.words {
-            for part in &word.parts {
-                if let Part::Script(nested) = part {
-                    prescan(coros, nested);
-                }
-            }
-        }
-    }
+    };
+    vm.push(result);
+    Ok(())
 }
 
 impl Compiler {
-    /// `coroutine name command ?arg ...?`.
-    pub(crate) fn cmd_coroutine(&mut self, args: &[Word]) -> Result<(), CompileError> {
-        let [name_w, command_w, actuals @ ..] = args else {
-            return self.error("wrong # args: should be \"coroutine name cmd ?arg ...?\"");
+    /// `coroutine`, `yield`, `yieldto`, `coroinject` and `coroprobe`: the words
+    /// as they are, for the op to act on.
+    pub(crate) fn cmd_coro(&mut self, name: &str, args: &[Word]) -> Result<(), CompileError> {
+        let (op, least, usage) = match name {
+            "coroutine" => (ext::CORO_CREATE, 2, "coroutine name cmd ?arg ...?"),
+            "yield" => (ext::CORO_YIELD, 0, "yield ?returnValue?"),
+            "yieldto" => (ext::CORO_YIELDTO, 1, "yieldto command ?arg ...?"),
+            "coroinject" => (
+                ext::CORO_INJECT,
+                2,
+                "coroinject coroName cmd ?arg1 arg2 ...?",
+            ),
+            _ => (ext::CORO_PROBE, 2, "coroprobe coroName cmd ?arg1 arg2 ...?"),
         };
-        if !self.static_ctx {
-            return self.error(
-                "\"coroutine\" is only supported at the top level of a script, or in a command \
-                 substitution in one",
-            );
+        if args.len() < least || (op == ext::CORO_YIELD && args.len() > 1) {
+            return self.error(format!("wrong # args: should be \"{usage}\""));
         }
-        let name = self.literal_of(name_w, "coroutine name")?.to_string();
-        let command = self.literal_of(command_w, "coroutine command")?.to_string();
-        if Compiler::BUILTINS.contains(&name.as_str()) {
-            return self.error(format!(
-                "redefining the built-in command \"{name}\" is not supported"
-            ));
-        }
-        if self.procs.contains_key(&name) {
-            return self.error(format!(
-                "coroutine \"{name}\" collides with a procedure of the same name, which is not \
-                 supported"
-            ));
-        }
-        // `coroutine name apply {params body} ?arg ...?` with the lambda written
-        // out is a coroutine of a procedure that has no name in the script: define
-        // one under a name no script can type, and start the coroutine at that.
-        let mut hidden_name = None;
-        let (command, actuals) = match self.coroutine_lambda(&name, &command, actuals) {
-            Some(((hidden, params, body), rest)) => {
-                // A command substitution at a script's top level runs once, as the
-                // script itself does, so the definition binds at compile time
-                // there as well.
-                let outer_top = std::mem::replace(&mut self.top_level, true);
-                let defined = self.define_hidden_proc(&hidden, &params, &body);
-                self.top_level = outer_top;
-                defined?;
-                hidden_name = Some(hidden.clone());
-                (hidden, rest)
+        let count = u8::try_from(args.len())
+            .map_err(|_| self.err(format!("more than 255 arguments to \"{name}\"")))?;
+        // In place of a built-in command: as `proc` has it.
+        if let Some(created) = args.first().and_then(Word::as_literal) {
+            if op == ext::CORO_CREATE && crate::names::is_command(created) {
+                self.note_traced_command(created);
+                self.seen_runtime.insert(created.to_string());
             }
-            None => (command, actuals),
-        };
-        if Compiler::BUILTINS.contains(&command.as_str()) {
-            return self.error(format!(
-                "a coroutine of the built-in command \"{command}\" is not supported; its body \
-                 must be a procedure this script defines"
-            ));
         }
-        if !self.procs.contains_key(&command) {
-            return self.error(format!("invalid command name \"{command}\""));
-        }
-
-        // The hidden name of a lambda's procedure never reaches a message.
-        let slots = self.push_actuals(&command, actuals).map_err(|mut e| {
-            if let Some(hidden) = &hidden_name {
-                e.msg = e.msg.replace(hidden.as_str(), "apply lambdaExpr");
-            }
-            e
-        })?;
-        let count = u8::try_from(slots).map_err(|_| {
-            self.err(format!(
-                "procedure \"{command}\" has more than 255 formal parameters"
-            ))
-        })?;
-        self.push_str(&name);
-        self.push_str(&command);
-        self.emit(Op::Extended(ext::CORO_CREATE, count), -(slots as i32) - 1);
-        // The name is only registered by the prescan, which has seen every
-        // position this command is allowed to appear in.
-        Ok(())
-    }
-
-    /// The parameter list and body of an `apply` whose lambda is a literal of two
-    /// elements (or three, naming the global namespace), the name a procedure
-    /// standing for it is filed under, and the actuals that follow the lambda.
-    ///
-    /// `None` for anything else, which keeps the refusal: a lambda that is
-    /// computed, or that names another namespace, has no body to compile here.
-    #[allow(clippy::type_complexity)]
-    fn coroutine_lambda<'w>(
-        &self,
-        coroutine: &str,
-        command: &str,
-        actuals: &'w [Word],
-    ) -> Option<((String, String, String), &'w [Word])> {
-        if command != "apply" {
-            return None;
-        }
-        let (lambda, rest) = actuals.split_first()?;
-        let parts = crate::list::split(lambda.as_literal()?).ok()?;
-        let (params, body) = match parts.as_slice() {
-            [params, body] => (params, body),
-            [params, body, ns] if ns == "::" || ns.is_empty() => (params, body),
-            _ => return None,
-        };
-        let name = format!("\u{0}lambda {coroutine} {}", self.command_line);
-        Some(((name, params.clone(), body.clone()), rest))
-    }
-
-    /// Define the procedure a literal lambda stands for, as the `proc` command it
-    /// is, at the point the `coroutine` command is written.
-    fn define_hidden_proc(
-        &mut self,
-        name: &str,
-        params: &str,
-        body: &str,
-    ) -> Result<(), CompileError> {
-        let literal = |text: &str| Word {
-            parts: vec![Part::Lit(text.to_string())],
-            braced: true,
-            ..Word::default()
-        };
-        self.cmd_proc(&[literal(name), literal(params), literal(body)])?;
-        self.emit(Op::Pop, -1);
-        Ok(())
-    }
-
-    /// A coroutine's context command: `name ?arg ...?` resumes it.
-    ///
-    /// How many arguments it takes depends on how the coroutine suspended —
-    /// one at most after `yield`, any number after `yieldto` — so the count is
-    /// checked by the driver, which knows, and not here.
-    pub(crate) fn call_coro(&mut self, name: &str, args: &[Word]) -> Result<(), CompileError> {
-        let count = u8::try_from(args.len()).map_err(|_| {
-            self.err(format!(
-                "more than 255 arguments to the coroutine \"{name}\""
-            ))
-        })?;
+        let ns = self.ns.current.clone();
+        self.push_str(&ns);
         for w in args {
             self.word(w)?;
         }
-        self.push_str(name);
-        self.emit(Op::Extended(ext::CORO_RESUME, count), -(args.len() as i32));
-        Ok(())
-    }
-
-    /// `yield ?value?`. Whether this runs inside a coroutine is a property of
-    /// the call, not of the code — the same procedure may be called both ways —
-    /// so the driver raises Tcl's error for the loose case at run time.
-    pub(crate) fn cmd_yield(&mut self, args: &[Word]) -> Result<(), CompileError> {
-        match args {
-            [] => self.push_empty(),
-            [value] => self.word(value)?,
-            _ => return self.error("wrong # args: should be \"yield ?value?\""),
-        }
-        // One value in, one value out: the resumption value replaces it.
-        self.emit(Op::Extended(ext::CORO_YIELD, 0), 0);
-        Ok(())
-    }
-
-    /// `yieldto name ?arg ...?`, where `name` is a coroutine of this script.
-    ///
-    /// A literal target is checked here; one that has to be evaluated — the
-    /// documented three-way juggler passes the next coroutine's name in a
-    /// variable — is checked by the driver when the transfer happens.
-    pub(crate) fn cmd_yieldto(&mut self, args: &[Word]) -> Result<(), CompileError> {
-        let [target_w, actuals @ ..] = args else {
-            return self.error("wrong # args: should be \"yieldto command ?arg ...?\"");
-        };
-        if let Some(target) = target_w.as_literal() {
-            if !self.coros.contains(target) {
-                return self.error(format!(
-                    "\"yieldto {target}\": ceding control to a command that is not a coroutine \
-                     of this script is not supported"
-                ));
-            }
-        }
-        let count = u8::try_from(actuals.len())
-            .map_err(|_| self.err("more than 255 arguments to \"yieldto\"".to_string()))?;
-        self.word(target_w)?;
-        for w in actuals {
-            self.word(w)?;
-        }
-        self.emit(
-            Op::Extended(ext::CORO_YIELDTO, count),
-            -(actuals.len() as i32),
-        );
+        self.emit(Op::Extended(op, count), -i32::from(count));
         Ok(())
     }
 
     /// `info coroutine`, reached from the `info` ensemble in
-    /// [`crate::cmd_info`]. The subcommand's own arity is checked here, where
-    /// the coroutine ops live.
+    /// [`crate::cmd_info`].
     pub(crate) fn info_coroutine(&mut self, args: &[Word]) -> Result<(), CompileError> {
         if !args.is_empty() {
             return self.error("wrong # args: should be \"info coroutine\"");
         }
         self.emit(Op::Extended(ext::CORO_INFO, 0), 1);
         Ok(())
+    }
+}
+
+/// Collect the names the script's `coroutine` commands create, wherever they are
+/// written out: a procedure of the same name is replaced when one runs, so calls
+/// to it are decided then.
+pub(crate) fn prescan(
+    names: &mut std::collections::HashSet<String>,
+    script: &crate::parser::Script,
+) {
+    for cmd in &script.commands {
+        if cmd.words.first().and_then(Word::as_literal) == Some("coroutine") {
+            if let Some(name) = cmd.words.get(1).and_then(Word::as_literal) {
+                names.insert(name.to_string());
+            }
+        }
+        for word in &cmd.words {
+            for part in &word.parts {
+                if let crate::parser::Part::Script(nested) = part {
+                    prescan(names, nested);
+                }
+            }
+        }
     }
 }

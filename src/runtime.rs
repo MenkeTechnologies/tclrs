@@ -23,13 +23,11 @@
 //! * an [`Interp`] owns the variables and holds them between evaluations, which
 //!   is what makes a REPL a REPL and what lets the `eval` command run a script
 //!   built at run time and see the same state the script that built it sees;
-//! * a `Machine` drives one evaluation. A script that uses no coroutine is
-//!   one VM run in a loop that only ever restarts it at a `catch` handler; a
-//!   script that creates coroutines has one VM per context, and the same loop
-//!   also services the requests their ops raise. Both paths share one
-//!   mechanism: an op stashes something in a cell and halts, and the driver
-//!   reads the cell after `run()` returns — the pattern fusevm's scheduler is
-//!   built on;
+//! * a `Machine` drives one evaluation: one VM run in a loop that only ever
+//!   restarts it at a `catch` handler. An op that fails stashes the error in a
+//!   cell and halts, and the driver reads the cell after `run()` returns. A
+//!   coroutine is an evaluation like any other, on a native stack of its own —
+//!   see [`crate::coro`];
 //! * `Hooks::install` is the only place a hook is put on a VM, so the main
 //!   VM, every coroutine's VM and every nested `eval`'s VM behave alike.
 //!
@@ -60,7 +58,7 @@ use num_traits::{FromPrimitive, Signed, ToPrimitive, Zero};
 
 use crate::cache::ChunkCache;
 use crate::compiler::{ext, ext_wide, Place};
-use crate::coro::{self, Request};
+use crate::coro;
 use crate::list;
 
 /// The outcome of running a script.
@@ -335,6 +333,30 @@ impl TclError {
         error
     }
 
+    /// The error, out of a script run by a command that says `line` of it in
+    /// `errorInfo`: `(-compare command)`.
+    pub(crate) fn labelled(mut self, line: impl FnOnce(usize) -> String) -> Self {
+        if self.code == TCL_ERROR {
+            if let Some(info) = self.info.as_deref_mut() {
+                let at = info.entries.last().map_or(1, |entry| entry.line);
+                info.label(line(at));
+            }
+        }
+        self
+    }
+
+    /// The `errorInfo` of an error nothing caught — the message, then the
+    /// commands it left — and the line of the outermost of them, which is the
+    /// one `(file "…" line N)` names.
+    pub fn error_info(&self) -> (String, Option<usize>) {
+        let Some(mut info) = self.info.as_deref().cloned() else {
+            return (self.msg.clone(), self.line);
+        };
+        info.settle();
+        let line = info.entries.last().map(|entry| entry.line).or(self.line);
+        (info.info(&self.msg, info.entries.len()), line)
+    }
+
     /// The message a code that reached the outermost level is reported with.
     /// A `break` nothing absorbed is not "the script returned 3"; it is the
     /// reference interpreter's `invoked "break" outside of a loop`.
@@ -371,7 +393,8 @@ pub(crate) struct Trace {
 
 impl fmt::Display for TclError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.line {
+        // Where a command that ran was is in its record ([`TclError::error_info`]).
+        match self.line.filter(|_| self.info.is_none()) {
             Some(line) => write!(f, "{} (line {line})", self.msg),
             None => f.write_str(&self.msg),
         }
@@ -692,17 +715,8 @@ pub(crate) struct State {
     /// How many scripts are running, counting the outermost.
     depth: usize,
     limit: usize,
-    /// The contexts whose VMs are running, outermost first: the coroutine's
-    /// name, or `None` for a script's own main context.
-    ///
-    /// A nested script runs a machine of its own, which cannot see the machine
-    /// that started it. This is what lets a `yield` in an `eval`'d script tell
-    /// that it is inside a coroutine, and say so, rather than report the
-    /// reference interpreter's message for a `yield` that is in no coroutine.
-    ///
-    /// Parallel to [`Interpreter::running`], which is the same stack of runs seen
-    /// as chunks rather than as coroutine contexts.
-    contexts: Vec<Option<String>>,
+    /// The coroutines ([`crate::coro`]).
+    pub(crate) coros: coro::Coros,
     /// The `after` scripts this interpreter has registered and not yet run.
     /// Tcl keeps them on the interpreter too (`Tcl_SetAssocData(interp,
     /// "tclAfter", …)`, `generic/tclTimer.c:801-807`); see
@@ -711,6 +725,41 @@ pub(crate) struct State {
     /// The object system: every TclOO object and class, and the method and
     /// definition contexts in progress ([`crate::oo`]).
     pub(crate) oo: crate::oo::Oo,
+}
+
+/// What an interpreter keeps about the evaluations in progress on one native
+/// stack, which a coroutine takes with it when it is suspended.
+#[derive(Default)]
+pub(crate) struct StateStacks {
+    running: Vec<Arc<Chunk>>,
+    views: Vec<View>,
+    view: Option<u64>,
+    contexts: Vec<crate::oo::Frame>,
+    /// How many evaluations are in progress on the parked stack or, while it is
+    /// the one running, how many were on the one it was entered from.
+    depth: usize,
+    entered: bool,
+}
+
+impl State {
+    /// Exchange the stacks of this interpreter's evaluations with `parked`.
+    ///
+    /// The depth is a count of every evaluation in progress, a resumer's
+    /// included, so it is the difference that is parked: entering adds what the
+    /// coroutine had, and leaving takes off what it has now.
+    pub(crate) fn exchange_stacks(&mut self, parked: &mut StateStacks) {
+        std::mem::swap(&mut self.running, &mut parked.running);
+        std::mem::swap(&mut self.views, &mut parked.views);
+        std::mem::swap(&mut self.view, &mut parked.view);
+        std::mem::swap(&mut self.oo.stack, &mut parked.contexts);
+        let outer = std::mem::replace(&mut parked.depth, self.depth);
+        if parked.entered {
+            (self.depth, parked.depth) = (outer, self.depth - outer);
+        } else {
+            self.depth += outer;
+        }
+        parked.entered = !parked.entered;
+    }
 }
 
 /// A procedure activation's variables, laid out as the table a nested script
@@ -773,7 +822,7 @@ impl Interp {
                 output,
                 depth: 0,
                 limit: DEFAULT_RECURSION_LIMIT,
-                contexts: Vec::new(),
+                coros: coro::Coros::default(),
                 afters: crate::cmd_after::Afters::default(),
                 oo: crate::oo::Oo::default(),
             })),
@@ -811,7 +860,7 @@ impl Interp {
 
     /// Compile and run a script, returning the value of its last command.
     pub fn eval(&mut self, src: &str) -> Result<String, TclError> {
-        Self::outermost(run_source(&self.shared, src))
+        Self::outermost(run_file(&self.shared, src))
     }
 
     /// Run a chunk this interpreter did not compile, against its variables.
@@ -822,7 +871,7 @@ impl Interp {
     /// [`crate::compiler::compile_debug`]'s output, which is the same script
     /// with a line marker before every command.
     pub fn run_chunk(&mut self, chunk: fusevm::Chunk) -> Result<String, TclError> {
-        Self::outermost(Machine::run(&self.shared, Arc::new(chunk)))
+        Self::outermost(Machine::run(&self.shared, Arc::new(chunk), true))
     }
 
     /// Set a variable from the host — how the binary supplies `argv0`, `argc`
@@ -888,6 +937,12 @@ impl Interp {
     }
 }
 
+impl Drop for Interp {
+    fn drop(&mut self) {
+        coro::delete_all(&self.shared);
+    }
+}
+
 impl Default for Interp {
     fn default() -> Self {
         Interp::new()
@@ -901,11 +956,26 @@ pub(crate) fn run_source(shared: &Shared, src: &str) -> Result<Value, TclError> 
     run_source_at(shared, src, crate::levels::here())
 }
 
+/// [`run_source`] for the text of a script file, whose commands tclsh evaluates
+/// one by one rather than compiling them ([`crate::errinfo::Link`]).
+pub(crate) fn run_file(shared: &Shared, src: &str) -> Result<Value, TclError> {
+    evaluate(shared, src, crate::levels::here(), true)
+}
+
 /// [`run_source`] at a stated place in the call stack.
 pub(crate) fn run_source_at(
     shared: &Shared,
     src: &str,
     site: crate::levels::Site,
+) -> Result<Value, TclError> {
+    evaluate(shared, src, site, false)
+}
+
+fn evaluate(
+    shared: &Shared,
+    src: &str,
+    site: crate::levels::Site,
+    direct: bool,
 ) -> Result<Value, TclError> {
     {
         let mut state = shared.lock().expect("interpreter lock");
@@ -930,13 +1000,13 @@ pub(crate) fn run_source_at(
     // lets a `proc` this run defines record the chunk it belongs to without a
     // second copy of the program. See [`State::running`].
     let result = match compiled {
-        Ok(chunk) => Machine::run(shared, chunk),
+        Ok(chunk) => Machine::run(shared, chunk, direct),
         // The whole script would not parse. The reference interpreter never
         // saw the bad command: it parses one command, runs it, and parses the
         // next, so everything before the failure has already run and produced
         // its output — and if one of those commands failed, THAT is the error
         // reported, not the syntax error further down. See `run_prefix`.
-        Err(e) => run_prefix(shared, src, &ns, e),
+        Err(e) => run_prefix(shared, src, &ns, e, direct),
     };
     drop(run);
     shared.lock().expect("interpreter lock").depth -= 1;
@@ -1047,22 +1117,32 @@ fn live_arrays(state: &State, src: &str) -> Vec<String> {
 /// `missing close-brace` at the line the failing command STARTS on. A lowering
 /// failure (the parse succeeded, the compile did not) has no prefix and is
 /// returned unchanged.
-fn run_prefix(shared: &Shared, src: &str, ns: &str, err: TclError) -> Result<Value, TclError> {
-    let Some((end, line, _)) = crate::parser::valid_prefix(src) else {
+fn run_prefix(
+    shared: &Shared,
+    src: &str,
+    ns: &str,
+    err: TclError,
+    direct: bool,
+) -> Result<Value, TclError> {
+    let Some(failed) = crate::parser::valid_prefix(src) else {
         return Err(err);
     };
+    // The command is logged up to the character that is to blame.
+    let blamed = src[failed.term..].chars().next().map_or(0, char::len_utf8);
+    let text = &src[failed.start..failed.term + blamed];
     let err = TclError {
-        line: Some(line),
+        line: Some(failed.line),
+        info: Some(Box::new(crate::errinfo::unparsed(text, failed.line))),
         ..err
     };
-    if end == 0 {
+    if failed.end == 0 {
         return Err(err);
     }
-    let compiled = compile_here(shared, &src[..end], ns);
+    let compiled = compile_here(shared, &src[..failed.end], ns);
     // The prefix parsed, so it can only fail while running — and a command
     // that failed did so BEFORE the text the syntax error is in was reached,
     // which is the error the reference interpreter reports.
-    match compiled.and_then(|chunk| Machine::run(shared, chunk)) {
+    match compiled.and_then(|chunk| Machine::run(shared, chunk, direct)) {
         Ok(_) => Err(err),
         Err(e) => Err(e),
     }
@@ -1108,7 +1188,7 @@ pub(crate) fn call_in_chunk(
         frame: false,
     };
     let run = crate::levels::enter(shared, site);
-    let result = Machine::start(shared, Arc::clone(chunk), Some((entry, actuals)));
+    let result = Machine::start(shared, Arc::clone(chunk), Some((entry, actuals)), false);
     drop(run);
     shared.lock().expect("interpreter lock").depth -= 1;
     // This is a procedure-call boundary, and a `return` spends one level
@@ -2049,7 +2129,7 @@ enum FrameKind {
 /// need a driver that does, so [`crate::aot`] refuses a script using either
 /// before it compiles one.
 pub fn install_hooks(vm: &mut VM) -> Hooks {
-    let hooks = Hooks::new(Interp::new().shared);
+    let hooks = Hooks::new(Arc::clone(&Interp::new().shared));
     hooks.install(vm);
     hooks
 }
@@ -2062,7 +2142,9 @@ pub fn install_hooks(vm: &mut VM) -> Hooks {
 /// rather than through the VM (see [`ext::PUTS`]); a sink swapped in after the
 /// fact would catch only what fusevm's own ops print.
 pub fn install_hooks_capturing(vm: &mut VM, buf: Arc<Mutex<String>>) -> Hooks {
-    let hooks = Hooks::new(Interp::with_output(Output::Capture(buf)).shared);
+    let hooks = Hooks::new(Arc::clone(
+        &Interp::with_output(Output::Capture(buf)).shared,
+    ));
     hooks.install(vm);
     hooks
 }
@@ -2077,10 +2159,6 @@ pub struct Hooks {
     error: Arc<Mutex<Option<TclError>>>,
     /// `catch` regions the *running* VM has entered and not yet left.
     catches: Arc<Mutex<Vec<CatchFrame>>>,
-    /// The coroutine request an op raised, for the driver to service.
-    pending: Arc<Mutex<Option<Request>>>,
-    /// The name of the coroutine whose VM is running, for `info coroutine`.
-    current: Arc<Mutex<Option<String>>>,
     /// The interpreter a nested `eval` runs against.
     interp: Shared,
 }
@@ -2092,8 +2170,6 @@ impl Hooks {
             output,
             error: Arc::new(Mutex::new(None)),
             catches: Arc::new(Mutex::new(Vec::new())),
-            pending: Arc::new(Mutex::new(None)),
-            current: Arc::new(Mutex::new(None)),
             interp,
         }
     }
@@ -2194,8 +2270,6 @@ impl Hooks {
 
         let err_cell = Arc::clone(&self.error);
         let open = Arc::clone(&self.catches);
-        let pending = Arc::clone(&self.pending);
-        let current = Arc::clone(&self.current);
         let interp = Arc::clone(&self.interp);
         // `puts` writes here rather than through fusevm's `PrintLn`, so that
         // what reaches the channel is Tcl's string form of the value; see
@@ -2254,14 +2328,6 @@ impl Hooks {
                 vm.push(Value::Str(Arc::new(String::new())));
                 return;
             }
-            if coro::is_op(id) {
-                let name = current.lock().expect("coroutine lock").clone();
-                if let Some(request) = coro::extension(vm, id, arg, name.as_deref()) {
-                    *pending.lock().expect("request lock") = Some(request);
-                    vm.request_halt();
-                }
-                return;
-            }
             let outcome = match id {
                 // The ops that reach back out of the chunk: a nested script, a
                 // function an inline `rust` block exported, and the two halves
@@ -2290,6 +2356,7 @@ impl Hooks {
                 id if crate::cmd_namespace::is_op(id) => {
                     crate::cmd_namespace::extension(&interp, vm, id, arg)
                 }
+                id if coro::is_op(id) => coro::extension(&interp, vm, id, arg),
                 id if crate::cmd_source::is_op(id) => {
                     crate::cmd_source::extension(&interp, vm, id, arg)
                 }
@@ -2348,7 +2415,7 @@ impl Hooks {
                 // list block, because `-command` calls back into the
                 // interpreter once per compared pair — and whether a given call
                 // says `-command` is only known when it runs.
-                ext::LSORT => crate::cmd_list::lsort_op(&interp, vm, arg).map_err(TclError::plain),
+                ext::LSORT => crate::cmd_list::lsort_op(&interp, vm, arg),
                 // `regsub` for the same reason: `-command` calls back into the
                 // interpreter once per match, and whether a given call says
                 // `-command` is only known when it runs.
@@ -3518,24 +3585,6 @@ pub(crate) fn with_written_back<T>(
     out
 }
 
-/// What the interpreter holds for `name`, or `None` when it holds nothing.
-/// Only correct once [`flush_globals`] has run, which is what `vwait` does
-/// before it starts waiting.
-///
-/// The name arrives as a script wrote it, and the map is keyed the way
-/// [`crate::cmd_namespace::store_key`] spells a qualified name — `::done` is
-/// stored as `done`. `vwait ::done` is the ordinary spelling, so without the
-/// normalisation the wait watches a name nothing ever writes and ends as
-/// `would wait forever`.
-pub(crate) fn global_value(interp: &Shared, name: &str) -> Option<Value> {
-    interp
-        .lock()
-        .expect("interpreter lock")
-        .globals
-        .get(crate::cmd_namespace::store_key(name))
-        .cloned()
-}
-
 /// Every variable that is set, for `info globals` and `info vars`.
 ///
 /// Two sources, because neither is complete on its own: the interpreter's map
@@ -3657,62 +3706,29 @@ fn package_op(interp: &Shared, vm: &mut VM, argc: u8) -> Result<(), TclError> {
 
 // ── the driver ───────────────────────────────────────────────────────────
 
-/// How a context is suspended, which decides what resuming it may pass in.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Park {
-    /// Running, or about to be — the main script's context always is.
-    Running,
-    /// Suspended by `yield`, which takes at most one resumption value.
-    AtYield,
-    /// Suspended by `yieldto`, whose value is the whole resumption argument
-    /// list.
-    AtYieldTo,
-}
-
-/// One execution context: the main script, or a live coroutine.
-struct Context {
-    /// `None` once the context has been retired.
-    vm: Option<VM>,
-    /// The `catch` regions this context has open, parked while another runs.
-    catches: Vec<CatchFrame>,
-    /// The coroutine's name; `None` for the main script.
-    name: Option<String>,
-    /// Where control goes when this context yields, finishes or fails.
-    resumer: Option<usize>,
-    park: Park,
-}
-
-/// The driver of one evaluation: every execution context of one script, and
-/// the loop that runs them.
+/// The driver of one evaluation: its VM, and the loop that runs it.
 struct Machine {
     hooks: Hooks,
-    /// The compiled program, from which each coroutine's VM is built. Held as
-    /// the handle it arrived as, because a `proc` this run defines records it —
-    /// see [`State::running`].
+    /// The compiled program. Held as the handle it arrived as, because a `proc`
+    /// this run defines records it — see [`State::running`].
     chunk: Arc<Chunk>,
-    contexts: Vec<Context>,
-    /// Live coroutines by name. A name leaves as soon as its body ends, which
-    /// is what makes a later call report `invalid command name`.
-    live: HashMap<String, usize>,
-    /// Every name this run has ever made a coroutine of, so a `yieldto` at a
-    /// name that is not one can be told apart from one at a coroutine that has
-    /// since finished.
-    created: HashSet<String>,
-    /// The one global variable table, moved into whichever VM runs.
-    globals: Vec<Value>,
-    /// The context currently running.
-    current: usize,
-    /// Whether the main context was started inside a procedure body rather than
-    /// at the top of the chunk, which leaves a frame that returns past the end of
-    /// the program.
+    vm: VM,
+    /// The `catch` regions open, while the driver holds them rather than the
+    /// hooks of the running VM.
+    catches: Vec<CatchFrame>,
+    /// Whether the run was started inside a procedure body rather than at the
+    /// top of the chunk, which leaves a frame that returns past the end of the
+    /// program.
     entered: bool,
+    /// Whether the chunk is a script file's ([`run_file`]).
+    direct: bool,
 }
 
 impl Machine {
     /// Run one chunk against the interpreter's variables, from the first op to
-    /// the end of the main context.
-    fn run(shared: &Shared, chunk: Arc<Chunk>) -> Result<Value, TclError> {
-        Machine::start(shared, chunk, None)
+    /// the last.
+    fn run(shared: &Shared, chunk: Arc<Chunk>, direct: bool) -> Result<Value, TclError> {
+        Machine::start(shared, chunk, None, direct)
     }
 
     /// The same, optionally entering a procedure body inside the chunk instead
@@ -3721,18 +3737,18 @@ impl Machine {
     /// `at` is the body's entry point and its actual arguments, arranged the way
     /// the prologue expects them. They sit below a frame that returns past the
     /// end of the program, so the body's `Op::ReturnValue` ends this run with
-    /// the procedure's result — which is how [`Machine::create`] enters a
-    /// coroutine's body, and the reason both go through one function.
+    /// the procedure's result.
     fn start(
         shared: &Shared,
         chunk: Arc<Chunk>,
         at: Option<(usize, Vec<Value>)>,
+        direct: bool,
     ) -> Result<Value, TclError> {
         let entered = at.is_some();
         let hooks = Hooks::new(Arc::clone(shared));
         let mut main = acquire_vm(&chunk);
         hooks.install(&mut main);
-        let globals = seed(&chunk, shared);
+        main.globals = seed(&chunk, shared);
         if let Some((entry, actuals)) = at {
             let base = main.stack.len();
             for value in actuals {
@@ -3761,34 +3777,20 @@ impl Machine {
         let mut machine = Machine {
             hooks,
             chunk,
-            contexts: vec![Context {
-                vm: Some(main),
-                catches: Vec::new(),
-                name: None,
-                resumer: None,
-                park: Park::Running,
-            }],
-            live: HashMap::new(),
-            created: HashSet::new(),
-            globals,
-            current: 0,
+            vm: main,
+            catches: Vec::new(),
             entered,
+            direct,
         };
-        let outcome = machine.drive();
-        // The machine's first context is the VM this run started on; a
-        // coroutine's is not, and is dropped with the machine. Only the first
-        // goes back to the pool, and only if the run left it there — a
-        // coroutine switch can take it.
-        if let Some(vm) = machine.contexts[0].vm.take() {
-            release_vm(&machine.chunk, vm);
-        }
+        let outcome = machine.drive().map_err(|e| machine.leaving_file(e));
         // The variables a failing script did set are still set, as they are in
         // the reference interpreter, so the write-back happens either way.
-        flush(&machine.chunk, shared, &machine.globals);
+        flush(&machine.chunk, shared, &machine.vm.globals);
         shared.lock().expect("interpreter lock").running.pop();
         // Likewise the output: an error the caller prints must not overtake
         // what the failing script had already written.
         machine.hooks.output.flush();
+        release_vm(&machine.chunk, machine.vm);
 
         match outcome? {
             VMResult::Ok(v) => Ok(v),
@@ -3797,7 +3799,7 @@ impl Machine {
         }
     }
 
-    /// Run contexts until the main script finishes or an error escapes it.
+    /// Run until the script finishes or an error escapes it.
     fn drive(&mut self) -> Result<VMResult, TclError> {
         loop {
             let outcome = self.run_current();
@@ -3817,65 +3819,29 @@ impl Machine {
                 continue;
             }
 
-            let request = self.hooks.pending.lock().expect("request lock").take();
-            if let Some(request) = request {
-                // The op halted mid-expression, so `run` popped a live value
-                // from underneath it. Put it back before anything else touches
-                // this stack.
-                if let VMResult::Ok(v) = outcome {
-                    self.vm(self.current).stack.push(v);
-                }
-                if let Err(e) = self.service(request) {
-                    self.raise(e)?;
-                }
-                continue;
-            }
-
-            // Nothing was raised and nothing was requested: this context ran to
-            // the end of its program.
-            if self.current == 0 {
-                return Ok(outcome);
-            }
-            self.retire(outcome);
+            return Ok(outcome);
         }
     }
 
-    /// Swap the running context's state in, run its VM, and take the state back
-    /// out. Only one VM runs at a time, so the global table and the open
-    /// `catch` regions move rather than being copied.
+    /// Run the VM until it ends or an op fails.
     fn run_current(&mut self) -> VMResult {
-        let current = self.current;
-        let name = self.contexts[current].name.clone();
-        *self.hooks.current.lock().expect("coroutine lock") = name.clone();
-        *self.hooks.catches.lock().expect("catch lock") =
-            std::mem::take(&mut self.contexts[current].catches);
-        let globals = std::mem::take(&mut self.globals);
-        // A script this VM starts runs a machine of its own, which reads this to
-        // see what is running around it — see `State::running`.
-        self.hooks
-            .interp
-            .lock()
-            .expect("interpreter lock")
-            .contexts
-            .push(name);
-
-        let vm = self.vm(current);
-        vm.globals = globals;
-        vm.clear_halt();
-        let outcome = vm.run();
-        let globals = std::mem::take(&mut vm.globals);
+        *self.hooks.catches.lock().expect("catch lock") = std::mem::take(&mut self.catches);
+        self.vm.clear_halt();
+        let outcome = self.vm.run();
         crate::levels::resume();
-        self.hooks
-            .interp
-            .lock()
-            .expect("interpreter lock")
-            .contexts
-            .pop();
-
-        self.globals = globals;
-        self.contexts[current].catches =
-            std::mem::take(&mut self.hooks.catches.lock().expect("catch lock"));
+        self.catches = std::mem::take(&mut self.hooks.catches.lock().expect("catch lock"));
         outcome
+    }
+
+    /// An exception leaving the outermost script file: one that is no error yet is
+    /// about to be reported as one, by the command it came out of.
+    fn leaving_file(&self, mut e: TclError) -> TclError {
+        let outermost = self.hooks.interp.lock().expect("interpreter lock").depth <= 1;
+        if self.direct && outermost && e.info.is_none() {
+            let ip = self.vm.ip.saturating_sub(1);
+            e.info = crate::errinfo::outermost(&self.chunk, ip).map(Box::new);
+        }
+        e
     }
 
     /// Record, on an error that carries no record yet, what was executing when it
@@ -3887,21 +3853,14 @@ impl Machine {
         let chunk = Arc::clone(&self.chunk);
         returned |= e.level > 0;
         let started_inside = self.entered;
+        let direct = self.direct;
         let msg = e.msg.clone();
         let opts = e.opts.clone();
-        let vm = self.vm(self.current);
+        let vm = &self.vm;
         let failing = vm.ip.saturating_sub(1);
         let info = e.info.get_or_insert_with(Default::default);
         let first = info.entries.is_empty();
-        let reraise = matches!(
-            chunk.ops.get(failing),
-            Some(fusevm::Op::Extended(id, _)) if *id == ext::RERAISE
-        );
-        let inline = matches!(
-            chunk.ops.get(failing),
-            Some(fusevm::Op::Extended(id, _)) if *id == ext::SUBST
-        );
-        info.extend(vm, &chunk, failing, started_inside, reraise, inline);
+        info.extend(vm, &chunk, failing, started_inside, direct);
         if !first || info.entries.is_empty() {
             return;
         }
@@ -3913,18 +3872,21 @@ impl Machine {
                 .entries
                 .iter()
                 .position(|en| en.depth != top)
-                .unwrap_or(info.entries.len());
+                // A script file's own command is where the script ended.
+                .unwrap_or(info.entries.len() - usize::from(direct));
             info.entries.drain(..keep);
             info.suppress_first = false;
         }
-        if info.stack_prefix.is_empty() && !info.suppress_first {
+        if info.stack_prefix.is_empty() && !info.suppress_first && info.inner.is_empty() {
             let command = info.entries.first().map_or(String::new(), |en| {
                 crate::errinfo::first_word(&en.text).to_string()
             });
             if let Some(first) = info.entries.first() {
                 info.inner = crate::errinfo::inner_of(&first.text, &msg, &opts);
             }
-            info.invoked = crate::errinfo::begun_by_expression(&chunk, failing, &msg, &command);
+            info.invoked = info.entries.first().is_some_and(|first| {
+                crate::errinfo::begun_by_expression(vm, &chunk, failing, &msg, &first.text, direct)
+            });
             // An expression that would not parse names itself after the message,
             // which is where `(parsing expression "…")` comes from.
             if let Some(expression) = crate::errinfo::parsed_expression(&msg) {
@@ -3949,7 +3911,7 @@ impl Machine {
         }
         let chunk = Arc::clone(&self.chunk);
         let depth = {
-            let vm = self.vm(self.current);
+            let vm = &self.vm;
             let end = frame.frames.min(vm.frames.len());
             vm.frames[..end]
                 .iter()
@@ -3966,7 +3928,8 @@ impl Machine {
             line: upto
                 .checked_sub(1)
                 .and_then(|i| info.entries.get(i))
-                .map_or(1, |en| en.line),
+                // A record handed on is at the line it says.
+                .map_or(info.line_hint.max(1), |en| en.line),
         };
         self.set_global("errorInfo", &trace.info);
         self.set_global("errorCode", &e.code_text());
@@ -3985,7 +3948,7 @@ impl Machine {
             .iter()
             .position(|n| n == name || *n == qualified);
         if let Some(slot) = slot {
-            if let Some(cell) = self.globals.get_mut(slot) {
+            if let Some(cell) = self.vm.globals.get_mut(slot) {
                 *cell = value.clone();
             }
         }
@@ -3997,14 +3960,8 @@ impl Machine {
             .insert(name.to_string(), value);
     }
 
-    fn vm(&mut self, context: usize) -> &mut VM {
-        self.contexts[context].vm.as_mut().expect("live context")
-    }
-
-    /// Report a Tcl error in the running context: resume at its innermost open
-    /// `catch` handler, or — for a coroutine with none — end the coroutine and
-    /// report the error to whoever resumed it, as the reference implementation
-    /// does. `Err` means nothing was left to catch it.
+    /// Report a Tcl error: resume at the innermost open `catch` handler. `Err`
+    /// means nothing was left to catch it.
     fn raise(&mut self, mut e: TclError) -> Result<(), TclError> {
         self.trace(&mut e, false);
         // Every VM call frame the code unwinds past is a procedure-call
@@ -4013,16 +3970,16 @@ impl Machine {
         // `p` rather than reporting code 2 there. A call that crosses a *chunk*
         // boundary runs on a VM of its own, so its frames are not in this
         // count; [`call_in_chunk`] spends that level where the two VMs meet.
-        let mut depth = self.vm(self.current).frames.len();
+        let mut depth = self.vm.frames.len();
         loop {
-            if let Some(frame) = self.contexts[self.current].catches.last().copied() {
+            if let Some(frame) = self.catches.last().copied() {
                 // Which op of *this region's* call frame is running, which is
                 // what says whether a `continue` came out of a loop's step —
                 // see [`FrameKind::Loop`]. A raise from a deeper procedure
                 // stands, for this region, at the call that entered it, so
                 // `proc p {} {return -code continue}` called from a step
                 // leaves the loop exactly as a `continue` written there does.
-                let vm = self.vm(self.current);
+                let vm = &self.vm;
                 let raised_at = match vm.frames.get(frame.frames) {
                     Some(inner) => inner.return_ip.saturating_sub(1),
                     None => vm.ip,
@@ -4075,7 +4032,7 @@ impl Machine {
                     // This region does not absorb the code, so the loop is being
                     // abandoned and its `LOOP_LEAVE` will never run: the record
                     // goes here, and the unwind carries on outwards.
-                    self.contexts[self.current].catches.pop();
+                    self.catches.pop();
                     continue;
                 };
                 // A `catch` region ends at its handler — the `CATCH_END` that
@@ -4090,14 +4047,14 @@ impl Machine {
                 // raised `break` in a nested loop closed the *outer* one's
                 // region instead of its own.
                 if matches!(frame.kind, FrameKind::Catch(_)) {
-                    self.contexts[self.current].catches.pop();
+                    self.catches.pop();
                 }
                 let trace = match frame.kind {
                     FrameKind::Catch(handler) => self.absorbed(&e, &frame, handler),
                     FrameKind::Loop { .. } => None,
                 };
                 let options = e.options_with(trace.as_ref());
-                let vm = self.vm(self.current);
+                let vm = &mut self.vm;
                 // Unwind to the guarded script's entry state and hand the
                 // handler the code, the options and the message.
                 vm.frames.truncate(frame.frames);
@@ -4118,19 +4075,13 @@ impl Machine {
                 match self.spend_call_level(&mut e) {
                     Some(true) => return Ok(()),
                     Some(false) => {
-                        depth = self.vm(self.current).frames.len();
+                        depth = self.vm.frames.len();
                         continue;
                     }
                     None => {}
                 }
             }
-            if self.current == 0 {
-                return Err(e);
-            }
-            match self.discard(self.current) {
-                Some(resumer) => self.current = resumer,
-                None => return Err(e),
-            }
+            return Err(e);
         }
     }
 
@@ -4153,8 +4104,8 @@ impl Machine {
     /// the procedure's result instead of ending the procedure (measured against
     /// tclsh 9.0.4, which prints the dictionary and carries on).
     fn spend_call_level(&mut self, e: &mut TclError) -> Option<bool> {
-        let entered = self.entered && self.current == 0;
-        let vm = self.vm(self.current);
+        let entered = self.entered;
+        let vm = &mut self.vm;
         // The activation a run *entered* — a procedure called from another
         // chunk ([`call_in_chunk`]) — is the boundary between the two VMs, and
         // `call_in_chunk` spends its level. Spending it here as well turned
@@ -4196,207 +4147,6 @@ impl Machine {
             .push(Value::Str(Arc::new(std::mem::take(&mut e.msg))));
         vm.ip = frame.return_ip;
         Some(true)
-    }
-
-    /// The running coroutine's body returned: its value is the value of the
-    /// call that resumed it, and the coroutine is gone.
-    fn retire(&mut self, outcome: VMResult) {
-        let result = match outcome {
-            VMResult::Ok(v) => v,
-            _ => Value::Str(Arc::new(String::new())),
-        };
-        let resumer = self
-            .discard(self.current)
-            .expect("a running coroutine has a resumer");
-        self.vm(resumer).stack.push(result);
-        self.current = resumer;
-    }
-
-    /// Delete a coroutine's context, answering where control returns to.
-    fn discard(&mut self, context: usize) -> Option<usize> {
-        if let Some(name) = self.contexts[context].name.take() {
-            self.live.remove(&name);
-        }
-        self.contexts[context].vm = None;
-        self.contexts[context].catches.clear();
-        self.contexts[context].resumer.take()
-    }
-
-    /// Service one coroutine request. `Err` is a Tcl error raised in the
-    /// context that made the request.
-    fn service(&mut self, request: Request) -> Result<(), TclError> {
-        self.service_inner(request).map_err(TclError::plain)
-    }
-
-    fn service_inner(&mut self, request: Request) -> Result<(), String> {
-        match request {
-            Request::Create {
-                name,
-                command,
-                args,
-            } => self.create(name, &command, args),
-            Request::Resume { name, args } => {
-                let target = self.suspended(&name)?;
-                let value = self.resumption(target, &name, args)?;
-                let resumer = self.current;
-                self.enter(target, value, Some(resumer));
-                Ok(())
-            }
-            Request::Yield(value) => {
-                self.in_coroutine("yield")?;
-                self.contexts[self.current].park = Park::AtYield;
-                let resumer = self.contexts[self.current]
-                    .resumer
-                    .take()
-                    .expect("a running coroutine has a resumer");
-                self.vm(resumer).stack.push(value);
-                self.current = resumer;
-                Ok(())
-            }
-            Request::YieldTo { name, args } => {
-                self.in_coroutine("yieldto")?;
-                // `info coroutine` reports a qualified name and the juggler
-                // example cedes control to exactly that; with one namespace,
-                // `::c` and `c` are the same command.
-                let name = name.strip_prefix("::").unwrap_or(&name).to_string();
-                if !self.created.contains(&name) {
-                    // A `yieldto` whose target is a word could name any
-                    // command; only a coroutine of this script can be ceded to.
-                    return Err(format!(
-                        "\"yieldto {name}\": ceding control to a command that is not a \
-                         coroutine of this script is not supported"
-                    ));
-                }
-                let target = self.suspended(&name)?;
-                // The argument check happens before control moves, so a bad
-                // one is an error in the coroutine that wrote the `yieldto`.
-                let value = self.resumption(target, &name, args)?;
-                self.contexts[self.current].park = Park::AtYieldTo;
-                // The target inherits this coroutine's resumer: whatever it
-                // eventually produces is the value of the call that got us
-                // here, and this coroutine now has nowhere of its own to
-                // return to until something resumes it.
-                let inherited = self.contexts[self.current].resumer.take();
-                self.enter(target, value, inherited);
-                Ok(())
-            }
-        }
-    }
-
-    /// `coroutine name command ?arg…?`: a fresh VM over the same chunk,
-    /// positioned at the command's entry with the actual arguments below a
-    /// frame that returns past the end of the program, so the body returning
-    /// ends that VM's run.
-    fn create(&mut self, name: String, command: &str, args: Vec<Value>) -> Result<(), String> {
-        let entry = self
-            .chunk
-            .names
-            .iter()
-            .position(|n| n == command)
-            .and_then(|idx| self.chunk.find_sub(idx as u16))
-            .ok_or_else(|| format!("invalid command name \"{command}\""))?;
-
-        let mut vm = VM::new((*self.chunk).clone());
-        self.hooks.install(&mut vm);
-        let base = vm.stack.len();
-        for a in args {
-            vm.stack.push(a);
-        }
-        vm.frames.push(Frame {
-            return_ip: self.chunk.ops.len(),
-            stack_base: base,
-            slots: Vec::new(),
-            // The body is a procedure of this chunk, so the frame carries which
-            // one: that is what lets the VM answer a slot's name inside a
-            // coroutine, as it does inside an ordinary call.
-            entry_ip: Some(entry),
-        });
-        vm.ip = entry;
-
-        // A name that is still live is being re-created: the old context goes,
-        // as it does in the reference implementation.
-        if let Some(&old) = self.live.get(&name) {
-            self.discard(old);
-        }
-        let context = self.contexts.len();
-        self.contexts.push(Context {
-            vm: Some(vm),
-            catches: Vec::new(),
-            name: Some(name.clone()),
-            resumer: Some(self.current),
-            park: Park::Running,
-        });
-        self.created.insert(name.clone());
-        self.live.insert(name, context);
-        self.current = context;
-        Ok(())
-    }
-
-    /// Give a suspended context its resumption value and run it, recording
-    /// where it returns to.
-    fn enter(&mut self, target: usize, value: Value, resumer: Option<usize>) {
-        self.vm(target).stack.push(value);
-        self.contexts[target].resumer = resumer;
-        self.contexts[target].park = Park::Running;
-        self.current = target;
-    }
-
-    /// The context of the suspended coroutine `name`.
-    fn suspended(&self, name: &str) -> Result<usize, String> {
-        let Some(&context) = self.live.get(name) else {
-            return Err(format!("invalid command name \"{name}\""));
-        };
-        if self.contexts[context].park == Park::Running {
-            return Err(format!("coroutine \"{name}\" is already running"));
-        }
-        Ok(context)
-    }
-
-    /// The single value a resumption delivers, which depends on how the
-    /// coroutine suspended: `yield` produces its argument, so it takes at most
-    /// one; `yieldto` produces the whole argument list.
-    fn resumption(&self, target: usize, name: &str, args: Vec<Value>) -> Result<Value, String> {
-        match self.contexts[target].park {
-            Park::AtYieldTo => {
-                let words: Vec<String> = args.iter().map(to_tcl_string).collect();
-                Ok(Value::Str(Arc::new(list::join(&words))))
-            }
-            _ => match <[Value; 1]>::try_from(args) {
-                Ok([value]) => Ok(value),
-                Err(rest) if rest.is_empty() => Ok(Value::Str(Arc::new(String::new()))),
-                Err(_) => Err(format!("wrong # args: should be \"{name} ?arg?\"")),
-            },
-        }
-    }
-
-    /// `yield` and `yieldto` are errors outside a coroutine — and are refused,
-    /// for a different reason and with a different message, inside a script that
-    /// a coroutine reached through `eval`, `uplevel` or `apply`.
-    fn in_coroutine(&self, command: &str) -> Result<(), String> {
-        if self.contexts[self.current].name.is_some() {
-            return Ok(());
-        }
-        // Suspending here would have to park a VM that is waiting inside an op
-        // handler, several Rust frames below this one: the nested script's state
-        // is not part of what the outer VM saves when it parks, so resuming it
-        // could not come back to the middle of this script. It is refused
-        // outright rather than approximated, because every approximation loses
-        // whatever the nested script had set.
-        let nested = self
-            .hooks
-            .interp
-            .lock()
-            .expect("interpreter lock")
-            .contexts
-            .iter()
-            .any(Option::is_some);
-        if nested {
-            return Err(format!(
-                "{command} inside a script run by \"eval\", \"uplevel\" or \"apply\" is not \
-                 supported: a coroutine cannot suspend across one"
-            ));
-        }
-        Err(format!("{command} can only be called in a coroutine"))
     }
 }
 

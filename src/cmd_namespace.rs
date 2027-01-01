@@ -482,6 +482,12 @@ impl Registry {
         );
     }
 
+    /// The built-in command `fqn` no longer answers to its name, which a command
+    /// of another kind has taken.
+    pub(crate) fn replace_builtin(&mut self, fqn: &str) {
+        self.gone.insert(fqn.to_string());
+    }
+
     /// The `expr` functions: the built-in ones still in place, and the commands
     /// scripts have added to `::tcl::mathfunc`.
     pub(crate) fn functions(&self) -> Vec<String> {
@@ -1555,6 +1561,7 @@ pub(crate) fn extension(
     // A `rename` or a delete leaves the callbacks of the traces on the command
     // here, to run now that the registry is free.
     crate::cmd_trace::run_events(interp, vm)?;
+    crate::coro::reap(interp);
     vm.push(Value::Str(std::sync::Arc::new(result)));
     Ok(())
 }
@@ -1687,6 +1694,7 @@ fn rename(
     if entry.origin == old {
         entry.origin = new.clone();
     }
+    let old_name = old.clone();
     state.ns.gone.insert(old);
     state.ns.gone.remove(&new);
     if let Some(defined) = defined {
@@ -1699,6 +1707,7 @@ fn rename(
         }
         return Ok(String::new());
     }
+    state.coros.renamed(&old_name, &new);
     state.ns.commands.insert(new, entry);
     Ok(String::new())
 }
@@ -2101,7 +2110,7 @@ fn inscope(
 
 /// `namespace which -command` — the two-step search: the current namespace,
 /// then the root (`TclGetNamespaceForQualName`).
-fn which_command(reg: &Registry, here: &str, name: &str) -> Option<String> {
+pub(crate) fn which_command(reg: &Registry, here: &str, name: &str) -> Option<String> {
     let scoped = resolve(here, name);
     if reg.commands.contains_key(&scoped) {
         return Some(scoped);

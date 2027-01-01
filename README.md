@@ -278,7 +278,7 @@ rustc.
 
 **Registration happens while compiling, not while running.** This frontend
 resolves dispatch at compile time wherever the script's own text decides it — a
-name is a builtin, a top-level procedure, a coroutine, an exported Rust
+name is a builtin, a top-level procedure, an exported Rust
 function, or unknown before the VM starts — so the block is compiled and
 registered as its command is lowered, which is what makes `add` a known name by
 the next line. A procedure of the same name still wins: dispatch asks the
@@ -415,7 +415,7 @@ assert_eq!(tclrs::run_program(src, "ab\ncd\n")?, "AB\nCD\n");
 | Control flow | `if` / `elseif` / `else` — with the `else` keyword optional, so `if {$x} {a} {b}` is the form it is in tclsh — `while`, `for`, `foreach`, `switch` (`-exact`, `-glob`, `-nocase`), `break`, `continue` |
 | Procedures | `proc`, `return` (with `-code` — `ok`, `error`, `return`, `break`, `continue` or any integer — and `-level`), `apply` |
 | Errors | `catch` (with a result variable and an options variable), `try` (`on`, `trap`, `finally`, with `-during`), `error`, `throw`, `return -options` and any other option `return` is given; `-errorcode` for the errors builtins raise, and `-errorinfo`, `-errorstack`, `-errorline`, `$::errorInfo` and `$::errorCode` as the error leaves each command, procedure body and nested script, with `return -errorinfo` and `error`'s `errorInfo` argument; Tcl return codes across every boundary — a `break` or `continue` out of an `eval`, `uplevel` or `source` script reaches the loop, and one out of a procedure reaches its caller |
-| Coroutines | `coroutine`, `yield`, `yieldto`, `info coroutine` |
+| Coroutines | `coroutine`, `yield`, `yieldto`, `coroinject`, `coroprobe`, `info coroutine` |
 | Namespaces | `namespace` — `eval`, `current`, `qualifiers`, `tail`, `parent`, `children`, `exists`, `delete`, `code`, `inscope`, `export`, `import`, `forget`, `origin`, `which`, `upvar`, `ensemble exists` / `create` / `configure`, and calls through the ensemble command (`-map`, `-subcommands`, `-prefixes`); `variable`; `rename`; every built-in under its global spelling (`::puts`, `::string length`, `::tcl::prefix`), as a call and as a `proc` name |
 | Objects | TclOO: `oo::class`, `oo::object`, `oo::singleton`, `oo::abstract`, `oo::configurable` (`property`, `configure`), `oo::define`, `oo::objdefine`, `oo::copy`; constructors, destructors, methods, forwards, `export` / `unexport` / `private`, `superclass`, `mixin`, `filter` and `variable` with their slot operations, `deletemethod`, `renamemethod`, `classmethod`, `definitionnamespace`; `oo::DelegateName`; `self`, `my`, `next`, `nextto`, `myclass`, and the `oo::Helpers` commands `callback`, `mymethod`, `classvariable` and `link`; see [TclOO](#tcloo) |
 | The event loop | `after` — `ms`, `ms script`, `idle script`, `cancel`, `info`; `update`, `update idletasks`; `vwait` |
@@ -607,7 +607,7 @@ so every `proc` binds its name in the interpreter's run-time table as well as in
 its own chunk's address book, and the table holds the chunk with the entry point.
 A call that finds a procedure of the running chunk jumps to it; one that finds a
 procedure of another chunk runs that chunk's body on a VM of its own, positioned
-the way a coroutine's is, against the same interpreter variables. Four ops per
+at its entry, against the same interpreter variables. Four ops per
 definition, run once where the definition stands; nothing on a call path pays for
 it. `rename` moves the table's entry with the registry's, so a name taken away
 stops answering in every chunk.
@@ -638,19 +638,20 @@ its programs against tclsh byte for byte.
 
 ### Coroutines
 
-A coroutine is a second `fusevm::VM` over the same chunk. `coroutine name cmd
-?arg…?` positions it at the procedure's entry and enters it; `yield` halts that
-VM and hands its value to whoever resumed it; resuming pushes a value and runs
-it again. `yieldto` donates the resumer to another coroutine of the script, so
-the value of a call that ends in `yieldto` is whatever the target eventually
-produces. A body may suspend at any depth, inside a loop, and inside an open
-`catch`; an error that escapes a body deletes the coroutine and is reported to
-whatever resumed it; a coroutine's command goes away when its body ends, so a
-later call reports `invalid command name`.
+A coroutine runs on a native stack of its own. `coroutine name cmd ?arg…?` runs
+any command on a new one; `yield` switches back to whoever resumed it, handing
+over its value, and resuming switches in again with a value of its own. Nothing
+on the suspended stack has to be rebuilt, so a body may suspend at any depth —
+inside `eval`, `uplevel`, `apply`, a method, a loop, an open `catch`. `yieldto`
+suspends and runs a command in the resumer's place, `coroinject` adds a command to
+run at the next resumption and `coroprobe` runs one inside a suspended coroutine.
+An error that escapes the body deletes the coroutine and is reported to whatever
+resumed it.
 
-The driver owns the one global variable table and moves it into whichever VM is
-about to run, so every context sees the same variables. Exactly one VM runs at
-a time, so that is a move and not a copy.
+What a context owns beside its stack — its call frames, its variable views, its
+log of commands — is exchanged with the resumer's at each transfer. The command is
+an entry of the interpreter's command table, so `rename` moves it and deletes it,
+and a deleted coroutine's stack is unwound without running any more of the script.
 
 ### `eval`
 
@@ -924,14 +925,11 @@ value does. [`BUGS.md`](BUGS.md) is the ledger.
 | --- | --- |
 | Any command outside [the list above](#0x04-language-surface) | `invalid command name "X"` |
 | A `clock` instant before the Gregorian changeover, where the calendar depends on the locale | `clock: dates before the Gregorian changeover of 1752-09-14 are not supported yet` |
-| A computed `coroutine`, `yield` or `yieldto` word, and a computed name after `global` or `variable` — the commands whose effect a script run as a list cannot have on the enclosing frame. Every other built-in whose subcommand, body, condition or variable list is computed runs as the list its substituted words make | `coroutine name must be a literal in this phase` |
+| A computed name after `global` or `variable` — the commands whose effect a script run as a list cannot have on the enclosing frame. Every other built-in whose subcommand, body, condition or variable list is computed runs as the list its substituted words make | `variable name must be a literal in this phase` |
 | `dict info`, which reports the hash-table statistics of the *object* rather than of the value — two dictionaries with the same string answer differently when one of them shrank, and a third answer again once a list holds one, so it needs a dict that retains its table *and* a count of what holds it, [see BUGS.md](BUGS.md); `dict update` or `dict with` on an array element; `dict update`'s variable names when they are not literal | `dict info is not supported yet` |
 | `string wordend` / `wordstart` past ASCII | `string wordend/wordstart: characters beyond ASCII need Unicode category tables, which are not built yet` |
 | `format %a` / `%A`; any other letter is `bad field specifier "n"` instead. These are the one conversion Tcl does not perform: it builds the C spec and calls the platform `snprintf` (`generic/tclStringObj.c:2547`), so the answer is the C library's and the libraries this crate builds against do not agree — [see BUGS.md](BUGS.md) | `the "%a" conversion is not supported: tclsh hands it to the platform C library …` |
 | `regexp -about`. The group count is easy; the flag list is the reference engine's own compile-time telemetry (`REG_UUNPORT`, `REG_UNONPOSIX`, …), which a different engine can only guess at — and the result is one list, so half of it right and half of it guessed is a wrong list | `regexp -about is not supported yet: its second element is the reference engine's own compile-time telemetry …` |
-| A procedure and a coroutine of the same name; a coroutine named after a built-in | `procedure "c" collides with a coroutine of the same name, which is not supported` |
-| `yield` or `yieldto` inside a script run by `eval`, `uplevel` or `apply`. tclsh suspends the coroutine from inside the nested script; here that script runs a machine of its own, below the VM that would have to park, and that VM saves only its own state — so resuming could not return to the middle of the script | `yield inside a script run by "eval", "uplevel" or "apply" is not supported: a coroutine cannot suspend across one` |
-| `coroutine` anywhere but a script's top level or a command substitution in one; a coroutine of a built-in or of anything but one of the script's procedures; `yieldto` at a command that is not a coroutine of the script | `"coroutine" is only supported at the top level of a script, or in a command substitution in one` |
 | A computed `namespace eval` name or body inside a procedure, or a computed `namespace import` pattern | `a computed "namespace eval" name is not supported yet: this frontend resolves namespaces while compiling, so the name has to be written out` |
 | `namespace path`, `namespace unknown`; a computed `namespace upvar` namespace or variable | `"namespace path" is not supported yet: this frontend resolves namespaces while compiling, so the name has to be written out` |
 | An ensemble with `-parameters` or `-unknown`; `variable` naming a qualified name inside a procedure | `bad variable name "a::b": can't create a local variable with a namespace separator` |
@@ -947,9 +945,6 @@ value does. [`BUGS.md`](BUGS.md) is the ledger.
 | A non-literal option *name* in `encoding convertfrom` / `convertto` (`encoding convertfrom $opt tcl8 …`). Which argument is an option is decided by their count, which is known while compiling; which option it is, is not | the word is refused where a literal is required |
 | Input nesting past `parser::MAX_NESTING_DEPTH` — 64_000 command substitutions or array indices deep, well past anything the reference interpreter survives | `too many nested substitutions (infinite loop?)` |
 | Ahead-of-time compilation of a script using `catch`, `try` or a coroutine | `ahead-of-time compilation of a script using "catch" is not supported: it needs the driver that only the interpreter has` |
-
-`coroprobe`, `coroinject` and deleting a coroutine by renaming its command are
-not implemented; a coroutine goes away when its body ends.
 
 ---
 
@@ -1004,15 +999,15 @@ Tcl script → parser (Script/Command/Word) → fusevm bytecode → Interp → M
 | --- | --- |
 | **fusevm-hosted** | No local `vm.rs` / `jit.rs`. Each command lowers into a `fusevm::Chunk` and runs on the shared VM. |
 | **`Interp`** | The variables of a session, keyed by name, plus the source-keyed chunk cache. A chunk interns its own name table, so a slot vector cannot cross evaluations; the map is the authority and the vector is projected out of it on entry and read back into it on exit. |
-| **`Machine`** | One evaluation. It switches coroutine contexts, unwinds `catch`, services the requests coroutine ops raise, and moves the global slot vector between the VMs of one chunk. Every one of those works the same way: an op stashes something in a cell and halts, and the driver reads the cell after `run()` returns. |
-| **One install point** | The output sink, the numeric hook, the extension dispatch and `enable_tracing_jit` are installed in exactly one function, so the main VM, a coroutine's VM, a nested `eval`'s VM and an ahead-of-time run all behave alike. |
+| **`Machine`** | One evaluation: it enters the VM, unwinds `catch`, and moves the global slot vector between the VM and the interpreter. An op that needs it stashes something in a cell and halts, and the driver reads the cell after `run()` returns. |
+| **One install point** | The output sink, the numeric hook, the extension dispatch and `enable_tracing_jit` are installed in exactly one function, so the main VM, a nested `eval`'s VM and an ahead-of-time run all behave alike. |
 | **Numeric hook** | Catches operands the VM cannot compute on natively. An operand that parses as a number is one (including the `0x` / `0o` / `0b` / `0d` radix prefixes and `_` as numeric whitespace); comparisons fall back to string order when it does not; arithmetic on a non-number is an error. An integer past `i64` is where the hook earns its keep: fusevm's checked arithmetic hands the operands over on overflow, the hook computes the exact answer as a `BigInt` and returns it as its canonical decimal, and the fast path stays `i64` in registers. The hook also owns one comparison the VM could answer itself: an integer past 2^53 against a double. Reading the integer as an `f64` lands on a neighbouring value, so `expr {3**34 == double(3**34)}` would be 1 where tclsh says 0 — Tcl orders an integer against a double exactly, at every width, even though its *arithmetic* on the same pair promotes to a double. Only the frontend knows which of the two rules its language wants, so fusevm asks. |
 | **Extension ops** | `/` and `%` floor toward negative infinity (`-57 / 10` is `-6`, `-57 % 10` is `3`), `**` stays integral for integral operands *including a negative exponent* (`2 ** -1` is `0`), and a boolean op applies Tcl's rule for a condition, which is not the VM's truthiness. Tcl's *string* form is a frontend op wherever one is needed — `puts`, the always-string comparisons, word concatenation — because the VM's own stringification is not Tcl's for a double or a boolean, and none of those ops is JIT-eligible in fusevm anyway, so owning them costs no tier. An `expr` result is **not** converted: it stays the value the VM computed, which is what keeps an arithmetic loop free of extension ops. The list, associative and string commands are extension ops too. |
 | **No object heap** | Tcl's value model needs none on top of fusevm's: strings, integers and floats map onto `Value` directly. |
 
 Extension op ids are laid out so `runtime`'s dispatch can test ranges from the
 highest base down: the arithmetic ops and `puts` at 0–5, `eval` at 6,
-control flow at 7–9, the coroutine ops at 10–14, the boolean conversion at 15,
+control flow at 7–9, the boolean conversion at 15,
 the list commands from 16, the associative ones from 64, the string ones
 from 128, the regular-expression ones from 192 and the channel commands from
 256. `catch` is the one op
@@ -1074,7 +1069,7 @@ fusevm = { version = "0.26.9", features = ["jit", "jit-disk-cache", "aot", "ffi"
 | `ffi` | The compile-and-`dlopen` path behind [`rust { ... }`](#inline-rust). |
 
 One call arms the tiers, in the same function that installs every other hook,
-so the interpreter, the binary, a coroutine's VM and an ahead-of-time run all
+so the interpreter, the binary and an ahead-of-time run all
 get the same VM.
 
 ### What the tiers reach on Tcl today
@@ -1101,14 +1096,14 @@ puts [count 3000000]
 
 ```
 $ tclrs --tiers bench/counted_loop_proc.tcl
-ops                     28
+ops                     46
 block-JIT eligible      false
 block-JIT compiled      false
 largest eligible region none
-loop @7                trace-eligible=true traced=true blacklisted=false
+loop @15               trace-eligible=true traced=true blacklisted=false
 block-ineligible ops
   Call                  1
-  Extended              1
+  Extended              5
   ReturnValue           2
 reaches native code     true
 ```
@@ -1182,15 +1177,13 @@ It is the tracing tier.
 
 ```
 $ tclrs --tiers bench/counted_loop.tcl
-ops                     19
+ops                     28
 block-JIT eligible      false
 block-JIT compiled      false
 largest eligible region none
-loop @5                trace-eligible=true traced=true blacklisted=false
+loop @13               trace-eligible=true traced=true blacklisted=false
 block-ineligible ops
-  Extended              1
-  GetVar                3
-  SetVar                2
+  Extended              3
 reaches native code     true
 ```
 
@@ -1215,9 +1208,9 @@ safe for a Tcl script rather than only for a synthetic loop:
 - **A trace that would *write* a global that is not numeric at entry is refused
   outright**, because the write-back would otherwise drop the store silently.
 
-The ops are still listed above because that list answers the *block* tier's
-question, and the block tier still refuses globals — the whole chunk is not
-compiled in one piece. The loop inside it is.
+The list above answers the *block* tier's question. That tier takes globals too,
+and still refuses the chunk for its extension ops, so the chunk is not compiled in
+one piece. The loop inside it is.
 
 Wrapping a hot loop in a `proc` is no longer the workaround it was; the
 `counted_loop` and `counted_loop_proc` benchmark rows now land within a
@@ -1238,23 +1231,21 @@ puts [sum $l]
 
 ```
 $ tclrs --tiers foreach_proc.tcl
-ops                     58
+ops                     85
 block-JIT eligible      false
 block-JIT compiled      false
 largest eligible region none
-loop @10               trace-eligible=false traced=false blacklisted=false
-loop @39               trace-eligible=false traced=false blacklisted=false
+loop @18               trace-eligible=false traced=false blacklisted=false
+loop @65               trace-eligible=false traced=false blacklisted=false
 block-ineligible ops
   Call                  1
-  Extended              6
-  GetVar                3
+  Extended              12
   ReturnValue           2
-  SetVar                3
 reaches native code     false
 ```
 
-`loop @10` is the `foreach` inside the procedure — slots, and still refused;
-`loop @39` is the top-level `while` that builds the list, refused for `lappend`
+`loop @18` is the `foreach` inside the procedure — slots, and still refused;
+`loop @65` is the top-level `while` that builds the list, refused for `lappend`
 now that its global counter is no longer a reason. `foreach`'s loop state is carried by four frontend
 extension ops (`FOREACH_INIT` / `MORE` / `TAKE` / `ADVANCE`), and
 `is_trace_op_allowed_at` rejects `Op::Extended` outright — an extension handler
@@ -1373,7 +1364,7 @@ every VM, cannot wrap either.
 
 ### Limitations
 
-- **`catch`, `try` and coroutines are refused.** They are driven from outside
+- **`catch`, `try` and coroutines are refused.** They need the driver around
   `VM::run` — the driver reads a cell an op parked, restores the VM and runs it
   again — and fusevm's ahead-of-time entry owns the run and never hands control
   back mid-way. Compiling one would turn a caught error into a fatal one, so

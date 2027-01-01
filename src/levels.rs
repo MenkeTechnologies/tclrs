@@ -79,6 +79,15 @@ thread_local! {
     static SERIAL: Cell<u64> = const { Cell::new(0) };
 }
 
+/// The runs of one native stack ([`crate::coro`]).
+#[derive(Default)]
+pub(crate) struct Runs(Vec<Run>);
+
+/// Exchange the runs in progress with `parked`, as the running stack changes.
+pub(crate) fn exchange(parked: &mut Runs) {
+    RUNS.with(|r| std::mem::swap(&mut *r.borrow_mut(), &mut parked.0));
+}
+
 /// A number no other run or view has.
 pub(crate) fn serial() -> u64 {
     SERIAL.with(|s| {

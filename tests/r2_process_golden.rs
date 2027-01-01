@@ -9,8 +9,8 @@ fn pinned() {
     golden::check(
         "r2_process_golden",
         &[
-            Case { name: "exit_status_and_flush", script: "puts before\nexit 3\nputs after\n", stdout: "before\n", status: 3 },
-            Case { name: "exit_not_caught", script: "puts [catch {exit 4} m]\nputs unreachable\n", stdout: "", status: 4 },
+            Case { name: "exit_status_and_flush", script: "puts before\nexit 3\nputs after\n", stdout: "before\n", stderr: None, status: 3 },
+            Case { name: "exit_not_caught", script: "puts [catch {exit 4} m]\nputs unreachable\n", stdout: "", stderr: None, status: 4 },
             ok("exit_default_zero", "puts hi\nexit\n", "hi\n"),
             ok("exit_bad_arg", "puts [catch {exit abc} m]; puts $m\nputs [catch {exit 1 2} m]; puts $m\n", "1\nexpected integer but got \"abc\"\n1\nwrong # args: should be \"exit ?returnCode?\"\n"),
             ok("exit_flushes_open_channel", "set f [open r2_exit_flush.tmp w]\nputs -nonewline $f unflushed\nexit 0\n", ""),

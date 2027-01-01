@@ -427,8 +427,18 @@ pub(crate) fn fire_variable(
                 "read" => "read",
                 _ => "set",
             };
+            let kind = match op {
+                "set" => "write",
+                other => other,
+            };
+            let info = e.error_info().0;
+            let refused = crate::errinfo::preset(
+                format!("{info}\n    ({kind} trace on \"{name}\")"),
+                e.info.as_deref(),
+            );
             Err(TclError {
                 msg: format!("can't {verb} \"{name}\": {}", e.msg),
+                info: Some(Box::new(refused)),
                 ..TclError::plain(String::new())
             })
         }
@@ -511,7 +521,7 @@ pub(crate) fn run_scripts(
     for script in scripts {
         let src = callback(script, args);
         crate::runtime::with_written_back(interp, vm, |i| {
-            crate::runtime::run_source(i, &src).map(drop)
+            crate::coro::unsuspendable(|| crate::runtime::run_source(i, &src).map(drop))
         })?;
     }
     Ok(())
@@ -529,7 +539,7 @@ pub(crate) fn run_events(interp: &Shared, vm: &mut VM) -> Result<(), TclError> {
         };
         let src = callback(&event.script, &event.args);
         crate::runtime::with_written_back(interp, vm, |i| {
-            crate::runtime::run_source(i, &src).map(drop)
+            crate::coro::unsuspendable(|| crate::runtime::run_source(i, &src).map(drop))
         })?;
     }
 }

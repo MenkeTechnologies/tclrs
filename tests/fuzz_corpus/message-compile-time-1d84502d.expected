@@ -2,13 +2,13 @@
 # seed: 1   case: 00124   depth: 3   generator: scripts/fuzz/gen.tcl   shrink: 20 -> 3 lines in 2 round(s), 28/400 candidates checked
 # verdict: PASS	failed alike	
 # tclsh: 9.0.4
-# tclrs: tclrs 0.4.1
+# tclrs: tclrs 0.4.13
 # tclsh-status: 1
 # tclsh-stdout: 1-0\nm:\n1-0\nm:\n1-0\nm:\n1-0\nm:\n1-0\nm:\n
 # tclsh-stderr: expected floating-point number but got "pre-65535-post"\n
 # tclrs-status: 1
 # tclrs-stdout: 1-0\nm:\n1-0\nm:\n1-0\nm:\n1-0\nm:\n1-0\nm:\n
-# tclrs-stderr: expected floating-point number but got "pre-65535-post"\n
+# tclrs-stderr: expected floating-point number but got "pre-65535-post"\n    while executing\n"format %E "pre-$s3-post""\n    ("foreach" body line 1)\n    invoked from within\n"foreach {e18 e19} end-1 {puts [format %E "pre-$s3-post"]; puts [join end --]; break}"\n    ("default" arm line 1)\n    invoked from within\n"switch -glob -- [expr {255 | 4}] {a* {catch {catch {append f10 {#} end} m12; puts m:$m12; if {"9" ? 123456789 : (1)} {puts [format %X "x"]}} m11; puts..."\n    (file "target/fuzz/work/record/driven.tcl" line 23)\n
 #
 # The case itself is the sibling .tcl file. It is run spliced into
 # scripts/fuzz/drive.tcl, which is what the captured output above is of.

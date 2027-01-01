@@ -17,7 +17,7 @@
 //! means for a Tcl script in practice.
 //!
 //! Two constructs cannot be compiled this way at all. `catch` and coroutines
-//! are driven from outside `VM::run`: the driver in [`crate::runtime`] reads a
+//! need the driver around `VM::run`: for `catch`, [`crate::runtime`] reads a
 //! cell an op parked, restores the VM and runs it again. fusevm's AOT entry
 //! owns the run and never hands control back mid-way, so there is nowhere for
 //! that driver to sit — a script using either is refused here rather than

@@ -2,13 +2,13 @@
 # seed: 1   case: 00261   depth: 3   generator: scripts/fuzz/gen.tcl   shrink: 13 -> 3 lines in 3 round(s), 47/400 candidates checked
 # verdict: PASS	failed alike	
 # tclsh: 9.0.4
-# tclrs: tclrs 0.4.1
+# tclrs: tclrs 0.4.13
 # tclsh-status: 1
 # tclsh-stdout: 
 # tclsh-stderr: list element in braces followed by ";" instead of space\n
 # tclrs-status: 1
 # tclrs-stdout: 
-# tclrs-stderr: list element in braces followed by ";" instead of space\n    (file "target/fuzz/work/record/driven.tcl" line 23)\n
+# tclrs-stderr: list element in braces followed by ";" instead of space\n    while executing\n"switch -glob -- $s2 {a* {append s2 a*b 42; puts "a} default {puts a}; set d15 [dict create ? 10 7 b]}"\n    ("while" body line 1)\n    invoked from within\n"while {$w14 < 1} {incr w14; switch -glob -- $s2 {a* {append s2 a*b 42; puts "a} default {puts a}; set d15 [dict create ? 10 7 b]}}"\n    (file "target/fuzz/work/record/driven.tcl" line 23)\n
 #
 # The case itself is the sibling .tcl file. It is run spliced into
 # scripts/fuzz/drive.tcl, which is what the captured output above is of.

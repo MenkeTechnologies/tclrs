@@ -2,13 +2,13 @@
 # seed: 1   case: 00296   depth: 3   generator: scripts/fuzz/gen.tcl
 # verdict: PASS	failed alike	
 # tclsh: 9.0.4
-# tclrs: tclrs 0.4.1
+# tclrs: tclrs 0.4.13
 # tclsh-status: 1
 # tclsh-stdout: 
 # tclsh-stderr: expected integer but got "2hello[ab]"\n
 # tclrs-status: 1
 # tclrs-stdout: 
-# tclrs-stderr: expected integer but got "2hello[ab]"\n
+# tclrs-stderr: expected integer but got "2hello[ab]"\n    while executing\n"incr s2 0"\n    invoked from within\n"if {[llength { padded }] ^ 4} {if {1 + 1000} {if {[llength {[}] || 1.5} {array set a5 {}; incr s2 0}}}"\n    (file "target/fuzz/work/record/driven.tcl" line 24)\n
 #
 # The case itself is the sibling .tcl file. It is run spliced into
 # scripts/fuzz/drive.tcl, which is what the captured output above is of.

@@ -253,6 +253,7 @@ pub fn parse(src: &str) -> Result<Script, ParseError> {
     let mut p = Parser {
         src: src.as_bytes(),
         pos: 0,
+        open: None,
         line: 1,
         depth: 0,
         subst: SubstFlags::default(),
@@ -269,6 +270,20 @@ pub fn parse(src: &str) -> Result<Script, ParseError> {
     Ok(script)
 }
 
+/// Where a script stopped parsing.
+pub(crate) struct Unparsed {
+    /// The byte offset just past the last command that parsed: 0 when the very
+    /// first one failed.
+    pub end: usize,
+    /// Where the failing command begins, and on which line.
+    pub start: usize,
+    pub line: usize,
+    /// The character tclsh blames, `Tcl_Parse`'s `term`: what opened a construct
+    /// that is not closed, or what stands where a word had to end. The command's
+    /// text up to and including it is what the error is logged with.
+    pub term: usize,
+}
+
 /// The prefix of `src` that parses as whole commands, for a script the whole-
 /// script parse rejected.
 ///
@@ -280,14 +295,12 @@ pub fn parse(src: &str) -> Result<Script, ParseError> {
 /// Parsing the whole script up front, which is what lets one script lower to
 /// one chunk, would swallow both.
 ///
-/// Returns `(end, line, err)` — `end` is the byte offset just past the last
-/// command that parsed (0 when the very first one fails), `line` is the failing
-/// command's own first line, and `err` is what it raised. `None` when `src`
-/// parses: this is the recovery path and nothing else calls it.
-pub(crate) fn valid_prefix(src: &str) -> Option<(usize, usize, ParseError)> {
+/// `None` when `src` parses: this is the recovery path and nothing else calls it.
+pub(crate) fn valid_prefix(src: &str) -> Option<Unparsed> {
     let mut p = Parser {
         src: src.as_bytes(),
         pos: 0,
+        open: None,
         line: 1,
         depth: 0,
         subst: SubstFlags::default(),
@@ -303,10 +316,17 @@ pub(crate) fn valid_prefix(src: &str) -> Option<(usize, usize, ParseError)> {
         }
         // Where this command begins — what `end` becomes once it parses, and
         // the line the error names when it does not.
-        let start_line = p.line;
+        let start = p.pos;
+        let line = p.line;
+        let failed = |term| Unparsed {
+            end,
+            start,
+            line,
+            term,
+        };
         loop {
             if let Err(e) = p.parse_word(false) {
-                return Some((end, start_line, e));
+                return Some(failed(p.open.unwrap_or(e.offset)));
             }
             if !p.skip_word_gap() || p.at_command_end(false) {
                 break;
@@ -315,11 +335,7 @@ pub(crate) fn valid_prefix(src: &str) -> Option<(usize, usize, ParseError)> {
         // A `]` with no opening `[` stops the scan here exactly as it stops
         // `parse`, and it belongs to this command rather than to the prefix.
         if p.pos < p.src.len() && p.peek() == Some(b']') {
-            return Some((
-                end,
-                start_line,
-                p.error("extra characters after close-bracket"),
-            ));
+            return Some(failed(p.pos));
         }
         end = p.pos;
     }
@@ -336,7 +352,8 @@ pub(crate) fn substitution_at(src: &str, at: usize) -> Result<Option<(Part, usiz
     let mut p = Parser {
         src: src.as_bytes(),
         pos: at,
-        line: 1,
+        open: None,
+        line: line_at(src, at),
         depth: 0,
         subst: SubstFlags::default(),
         collect: false,
@@ -346,12 +363,18 @@ pub(crate) fn substitution_at(src: &str, at: usize) -> Result<Option<(Part, usiz
     Ok(p.parse_dollar()?.map(|part| (part, p.pos)))
 }
 
+/// The line of `src` the byte at `at` is on, counted from 1.
+fn line_at(src: &str, at: usize) -> usize {
+    1 + src.as_bytes()[..at].iter().filter(|&&b| b == b'\n').count()
+}
+
 /// Parse one `[...]` command substitution at `at`, which must index a `[`.
 pub(crate) fn command_at(src: &str, at: usize) -> Result<(Script, usize), ParseError> {
     let mut p = Parser {
         src: src.as_bytes(),
         pos: at + 1,
-        line: 1,
+        open: None,
+        line: line_at(src, at),
         depth: 0,
         subst: SubstFlags::default(),
         collect: false,
@@ -373,7 +396,8 @@ pub(crate) fn quoted_at(src: &str, at: usize) -> Result<(Vec<Part>, usize), Pars
     let mut p = Parser {
         src: src.as_bytes(),
         pos: at + 1,
-        line: 1,
+        open: None,
+        line: line_at(src, at),
         depth: 0,
         subst: SubstFlags::default(),
         collect: false,
@@ -396,6 +420,7 @@ pub(crate) fn backslash_at(src: &str, at: usize) -> (String, usize) {
     let mut p = Parser {
         src: src.as_bytes(),
         pos: at,
+        open: None,
         line: 1,
         depth: 0,
         subst: SubstFlags::default(),
@@ -419,6 +444,7 @@ pub(crate) fn braced_at(src: &str, at: usize) -> Result<(String, usize), ParseEr
     let mut p = Parser {
         src: src.as_bytes(),
         pos: at,
+        open: None,
         line: 1,
         depth: 0,
         subst: SubstFlags::default(),
@@ -499,6 +525,10 @@ pub struct SubstParse {
 struct Parser<'a> {
     src: &'a [u8],
     pos: usize,
+    /// Where the construct a parse failed for want of its close was opened. Kept
+    /// here rather than in [`ParseError`], which every frame of the recursive
+    /// parse holds room for.
+    open: Option<usize>,
     line: usize,
     /// How many command substitutions and array indices are open at the cursor —
     /// the recursion this parser does, bounded by [`MAX_NESTING_DEPTH`].
@@ -527,6 +557,7 @@ impl<'a> Parser<'a> {
         Parser {
             src,
             pos: 0,
+            open: None,
             line: 1,
             depth: 0,
             subst,
@@ -642,6 +673,12 @@ impl<'a> Parser<'a> {
             offset: self.pos,
             line: self.line,
         }
+    }
+
+    /// [`Parser::error`], for the construct opened at `open`.
+    fn unclosed(&mut self, msg: &str, open: usize) -> ParseError {
+        self.open = Some(open);
+        self.error(msg)
     }
 
     /// Rule 1: commands separated by newlines and semicolons; rule 10:
@@ -893,12 +930,14 @@ impl<'a> Parser<'a> {
     fn parse_parts(&mut self, ctx: Ctx, nested: bool) -> Result<Vec<Part>, ParseError> {
         let mut parts: Vec<Part> = Vec::new();
         let mut lit = String::new();
+        // The quote or parenthesis the parts stand after.
+        let open = self.pos.saturating_sub(1);
 
         loop {
             let Some(b) = self.peek() else {
                 match ctx {
-                    Ctx::Quoted => return Err(self.error("missing \"")),
-                    Ctx::Index => return Err(self.error("missing )")),
+                    Ctx::Quoted => return Err(self.unclosed("missing \"", open)),
+                    Ctx::Index => return Err(self.unclosed("missing )", open)),
                     Ctx::Bare | Ctx::All => break,
                 }
             };
@@ -958,7 +997,7 @@ impl<'a> Parser<'a> {
                     let inner = inner?;
                     self.depth -= 1;
                     if self.peek() != Some(b']') {
-                        return Err(self.error("missing close-bracket"));
+                        return Err(self.unclosed("missing close-bracket", opened - 1));
                     }
                     if self.collect {
                         self.scripts.push(

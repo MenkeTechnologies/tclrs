@@ -2,13 +2,13 @@
 # seed: 1   case: 00270   depth: 3   generator: scripts/fuzz/gen.tcl   shrink: 23 -> 4 lines in 2 round(s), 39/400 candidates checked
 # verdict: PASS	failed alike	
 # tclsh: 9.0.4
-# tclrs: tclrs 0.4.1
+# tclrs: tclrs 0.4.13
 # tclsh-status: 1
 # tclsh-stdout: a b c\na b c\na b c\n
 # tclsh-stderr: invalid command name "*"\n
 # tclrs-status: 1
 # tclrs-stdout: a b c\na b c\na b c\n
-# tclrs-stderr: invalid command name "*"\n    (file "target/fuzz/work/record/driven.tcl" line 24)\n
+# tclrs-stderr: invalid command name "*"\n    while executing\n"* {foreach e14 end {eval {puts 1}; if {-65536 << 1} {continue}}} default {incr s1 3; for {set f15 0} {$f15 < 5} {incr f15} {foreach e16 -0 {}}}"\n    (file "target/fuzz/work/record/driven.tcl" line 24)\n
 #
 # The case itself is the sibling .tcl file. It is run spliced into
 # scripts/fuzz/drive.tcl, which is what the captured output above is of.

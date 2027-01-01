@@ -2,13 +2,13 @@
 # seed: 1   case: 00066   depth: 3   generator: scripts/fuzz/gen.tcl   shrink: 17 -> 4 lines in 3 round(s), 58/400 candidates checked
 # verdict: PASS	failed alike	
 # tclsh: 9.0.4
-# tclrs: tclrs 0.4.1
+# tclrs: tclrs 0.4.13
 # tclsh-status: 1
 # tclsh-stdout: {hello world}\n1000\n{hello world}\n1000\n{hello world}\n1000\n{hello world}\n1000\n{hello world}\n1000\n2\n
 # tclsh-stderr: cannot use floating-point value "1.0" as left operand of "%"\n
 # tclrs-status: 1
 # tclrs-stdout: {hello world}\n1000\n{hello world}\n1000\n{hello world}\n1000\n{hello world}\n1000\n{hello world}\n1000\n2\n
-# tclrs-stderr: cannot use floating-point value "1.0" as left operand of "%"\n
+# tclrs-stderr: cannot use floating-point value "1.0" as left operand of "%"\n    invoked from within\n"if {1.0 % -2} {}"\n    (procedure "p6" line 1)\n    invoked from within\n"p6 "\n    ("for" body line 1)\n    invoked from within\n"for {set f7 0} {$f7 < 1} {incr f7} {set w8 0; while {$w8 < 5} {incr w8; set w9 0; while {$w9 < 1} {incr w9; set v10 [expr {1000 == 1}]; puts [lreplace..."\n    (file "target/fuzz/work/record/driven.tcl" line 24)\n
 #
 # The case itself is the sibling .tcl file. It is run spliced into
 # scripts/fuzz/drive.tcl, which is what the captured output above is of.

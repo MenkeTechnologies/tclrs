@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark light">
-  <meta name="description" content="tclrs — Command reference. Every one of the 377 names the current tclrs build implements: 119 commands, 169 ensemble subcommands, the expr operator ladder, the string is classes and the format conversions — each with a signature and a description, generated from the compiler's own tables. MIT licensed.">
+  <meta name="description" content="tclrs — Command reference. Every one of the 379 names the current tclrs build implements: 121 commands, 169 ensemble subcommands, the expr operator ladder, the string is classes and the format conversions — each with a signature and a description, generated from the compiler's own tables. MIT licensed.">
   <title>tclrs &mdash; Command Reference</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -126,15 +126,15 @@
 
     <main class="tutorial-main">
       <h2 class="tutorial-title"><span class="step-hash">&gt;_</span>LANGUAGE REFERENCE</h2>
-      <p class="tutorial-subtitle">Every name the current tclrs build knows &mdash; 119 commands,
+      <p class="tutorial-subtitle">Every name the current tclrs build knows &mdash; 121 commands,
       169 ensemble subcommands, the <code>expr</code> ladder, the
       <code>string is</code> classes and the <code>format</code> conversions &mdash; each with the
       signature the compiler reports and a description written from what the code does.
-      377 entries in all. Jump via the chapter index, or <kbd>Ctrl+F</kbd> for a name.</p>
+      379 entries in all. Jump via the chapter index, or <kbd>Ctrl+F</kbd> for a name.</p>
       <section class="tutorial-section">
         <h2>Chapters</h2>
         <ul class="chapter-index">
-          <li><a href="#ch-commands">Commands</a> <span class="chapter-count">119</span></li>
+          <li><a href="#ch-commands">Commands</a> <span class="chapter-count">121</span></li>
           <li><a href="#ch-string">The <code>string</code> ensemble</a> <span class="chapter-count">23</span></li>
           <li><a href="#ch-array">The <code>array</code> ensemble</a> <span class="chapter-count">13</span></li>
           <li><a href="#ch-dict">The <code>dict</code> ensemble</a> <span class="chapter-count">22</span></li>
@@ -147,7 +147,7 @@
 
       <section class="tutorial-section" id="ch-commands">
         <h2>Commands</h2>
-        <p class="chapter-meta">119 entries</p>
+        <p class="chapter-meta">121 entries</p>
         <p>Every command the current build compiles. A name absent from this
         chapter is <code>invalid command name "&hellip;"</code> at <em>compile</em>
         time, not a runtime lookup that fails &mdash; resolving the name while
@@ -159,7 +159,7 @@
 
         <div class="stat-grid">
           <div class="stat-card">
-            <div class="stat-val">119</div>
+            <div class="stat-val">121</div>
             <div class="stat-label">Commands</div>
           </div>
           <div class="stat-card">
@@ -260,11 +260,23 @@
 </code></pre>
           <p>Begin the innermost loop's next iteration; in a <code>for</code>, its step still runs first.</p>
         </article>
+        <article class="doc-entry" id="doc-cmd-coroinject">
+          <h3><a class="doc-anchor" href="#doc-cmd-coroinject">#</a> <code>coroinject</code></h3>
+          <pre><code class="lang-tcl">coroinject coroName cmd ?arg1 arg2 ...?
+</code></pre>
+          <p>Have a suspended coroutine run the command when it is next resumed, with the suspending command's name and the resumption value appended; its result replaces that value.</p>
+        </article>
+        <article class="doc-entry" id="doc-cmd-coroprobe">
+          <h3><a class="doc-anchor" href="#doc-cmd-coroprobe">#</a> <code>coroprobe</code></h3>
+          <pre><code class="lang-tcl">coroprobe coroName cmd ?arg1 arg2 ...?
+</code></pre>
+          <p>Run the command where a suspended coroutine stands, leaving it suspended, and answer its result.</p>
+        </article>
         <article class="doc-entry" id="doc-cmd-coroutine">
           <h3><a class="doc-anchor" href="#doc-cmd-coroutine">#</a> <code>coroutine</code></h3>
           <pre><code class="lang-tcl">coroutine name cmd ?arg ...?
 </code></pre>
-          <p>Create a coroutine context — a second VM over the same chunk — running one of the script's procedures, and enter it.</p>
+          <p>Run the command as a coroutine, on a stack of its own at the global level, until it first yields or ends; the name is then a command that resumes it.</p>
         </article>
         <article class="doc-entry" id="doc-cmd-dict">
           <h3><a class="doc-anchor" href="#doc-cmd-dict">#</a> <code>dict</code></h3>
@@ -888,7 +900,7 @@
           <h3><a class="doc-anchor" href="#doc-cmd-yieldto">#</a> <code>yieldto</code></h3>
           <pre><code class="lang-tcl">yieldto command ?arg ...?
 </code></pre>
-          <p>Suspend and donate the resumer to another coroutine of the script, which is what makes the transfer symmetric rather than a queue.</p>
+          <p>Suspend the running coroutine and have whoever resumed it run the command, whose result the resumption answers with. Resuming takes any number of arguments, which yieldto returns as a list.</p>
         </article>
       </section>
 
@@ -1325,7 +1337,7 @@
           <h3><a class="doc-anchor" href="#doc-info-coroutine">#</a> <code>info coroutine</code></h3>
           <pre><code class="lang-tcl">info coroutine
 </code></pre>
-          <p>The name of the coroutine whose context is running, or the empty string outside one. The one <code>info</code> subcommand answered from the coroutine machinery rather than from the interpreter's tables.</p>
+          <p>The qualified name of the running coroutine, or the empty string outside one.</p>
         </article>
         <article class="doc-entry" id="doc-info-default">
           <h3><a class="doc-anchor" href="#doc-info-default">#</a> <code>info default</code></h3>

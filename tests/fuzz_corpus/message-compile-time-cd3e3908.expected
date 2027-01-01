@@ -2,13 +2,13 @@
 # seed: 1   case: 00399   depth: 3   generator: scripts/fuzz/gen.tcl   shrink: 17 -> 6 lines in 2 round(s), 53/400 candidates checked
 # verdict: PASS	failed alike	
 # tclsh: 9.0.4
-# tclrs: tclrs 0.4.1
+# tclrs: tclrs 0.4.13
 # tclsh-status: 1
 # tclsh-stdout: pre-42-post\npre-42-post\npre-42-post\npre-42-post\n
 # tclsh-stderr: exponentiation of zero by negative power\n
 # tclrs-status: 1
 # tclrs-stdout: pre-42-post\npre-42-post\npre-42-post\npre-42-post\n
-# tclrs-stderr: exponentiation of zero by negative power\n
+# tclrs-stderr: exponentiation of zero by negative power\n    while executing\n"if {$s4 / 255} {set v13 "x"} elseif {$f7 ** -65536 * [llength {#}]} {puts -nonewline [list 0.1 hello]} else {eval {puts 1}}"\n    ("foreach" body line 1)\n    invoked from within\n"foreach {e11 e12} "x" {if {$s4 / 255} {set v13 "x"} elseif {$f7 ** -65536 * [llength {#}]} {puts -nonewline [list 0.1 hello]} else {eval {puts 1}}; wh..."\n    ("for" body line 1)\n    invoked from within\n"for {set f7 0} {$f7 < 1} {incr f7} {for {set f8 0} {$f8 < 4} {incr f8} {if {($s1) > [llength 3.0]} {set d9 [dict create x {cost$} A-B 1]; puts x}; put..."\n    (file "target/fuzz/work/record/driven.tcl" line 25)\n
 #
 # The case itself is the sibling .tcl file. It is run spliced into
 # scripts/fuzz/drive.tcl, which is what the captured output above is of.

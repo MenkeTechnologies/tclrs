@@ -143,22 +143,6 @@ pub mod ext {
     /// handling, which sit under the triple.
     pub const RERAISE_DURING: u8 = 2;
 
-    // Coroutines (`coro`). Every one but [`CORO_INFO`] parks the VM with a
-    // request the driver in [`crate::runtime`] services; see [`crate::coro`].
-
-    /// `[arg …, name, command]` with `arg` actual arguments — create the
-    /// coroutine `name` running `command`, and enter it.
-    pub const CORO_CREATE: u16 = 10;
-    /// `[arg …, name]` with `arg` actual arguments — resume the coroutine.
-    pub const CORO_RESUME: u16 = 11;
-    /// `[value]` — suspend this coroutine, handing `value` to its resumer.
-    pub const CORO_YIELD: u16 = 12;
-    /// `[name, arg …]` with `arg` actual arguments — suspend this coroutine and
-    /// enter the coroutine `name`, which inherits this one's resumer.
-    pub const CORO_YIELDTO: u16 = 13;
-    /// `info coroutine`: the running coroutine's qualified name, or `""`.
-    pub const CORO_INFO: u16 = 14;
-
     // ── the event loop and the scope commands ────────────────────────────
     //
     // `crate::cmd_after`, `crate::cmd_info` and `crate::cmd_scope`, in the
@@ -805,6 +789,19 @@ pub mod ext {
     pub const MATHOP_BASE: u16 = SUBSYSTEM_BASE + 13 * BLOCK;
     /// One past the mathop block.
     pub const MATHOP_END: u16 = MATHOP_BASE + BLOCK;
+    /// Coroutines ([`crate::coro`]). The operands of every op but [`CORO_INFO`]
+    /// are the namespace the command was written in and the command's words,
+    /// with the number of words in the inline operand.
+    pub const CORO_BASE: u16 = SUBSYSTEM_BASE + 14 * BLOCK;
+    pub const CORO_CREATE: u16 = CORO_BASE;
+    pub const CORO_YIELD: u16 = CORO_BASE + 1;
+    pub const CORO_YIELDTO: u16 = CORO_BASE + 2;
+    pub const CORO_INJECT: u16 = CORO_BASE + 3;
+    pub const CORO_PROBE: u16 = CORO_BASE + 4;
+    /// `info coroutine`: the running coroutine's qualified name, or `""`.
+    pub const CORO_INFO: u16 = CORO_BASE + 5;
+    /// One past the coroutine block.
+    pub const CORO_END: u16 = CORO_BASE + BLOCK;
 }
 
 /// Wide extension opcode ids, whose payload is a `usize` rather than a byte.
@@ -979,11 +976,7 @@ const NOT_LITERAL: &str = "must be a literal in this phase";
 /// nested script would link its own projection and leave the procedure's
 /// name unlinked. Their refusals stay.
 fn rebuildable(name: &str) -> bool {
-    crate::names::is_command(name)
-        && !matches!(
-            name,
-            "coroutine" | "yield" | "yieldto" | "global" | "variable"
-        )
+    crate::names::is_command(name) && !matches!(name, "global" | "variable")
 }
 
 fn defers_to_run_time(msg: &str) -> bool {
@@ -1254,8 +1247,8 @@ impl Body {
     /// before it reports `missing "`. The prefix is kept for the same reason.
     pub(crate) fn deferred(text: &str, msg: String) -> Body {
         let prefix = crate::parser::valid_prefix(text)
-            .filter(|(end, _, _)| *end > 0)
-            .and_then(|(end, _, _)| crate::parser::parse(&text[..end]).ok());
+            .filter(|failed| failed.end > 0)
+            .and_then(|failed| crate::parser::parse(&text[..failed.end]).ok());
         Body::Deferred { prefix, msg }
     }
 }
@@ -1421,9 +1414,6 @@ pub(crate) struct Compiler {
     pub(crate) runtime: HashSet<String>,
     /// The same, found during this pass — what the next one is given.
     pub(crate) seen_runtime: HashSet<String>,
-    /// Names the script's own `coroutine` commands create. A call to one of
-    /// them resumes the coroutine instead of calling a procedure.
-    pub(crate) coros: HashSet<String>,
     /// How many `catch` regions enclose the code being compiled.
     pub(crate) catch_depth: usize,
     /// How many re-parsed bodies enclose the code being compiled. Nonzero means
@@ -1434,11 +1424,6 @@ pub(crate) struct Compiler {
     /// Whether the command being compiled is one of the script's own, rather
     /// than one inside a body or a command substitution.
     pub(crate) top_level: bool,
-    /// Whether the command being compiled runs exactly once, at a position
-    /// [`crate::coro::prescan`] also reaches: the script's own commands and the
-    /// command substitutions inside them. A `coroutine` command may only appear
-    /// there, since its name has to be known to every call site.
-    pub(crate) static_ctx: bool,
     /// Emit a `ext_wide::DBG_LINE` marker before every command, which is what
     /// lets a debugger stop at one. Off for every ordinary compilation.
     pub(crate) debug: bool,
@@ -1581,11 +1566,9 @@ impl Compiler {
             defined: HashSet::new(),
             runtime,
             seen_runtime: HashSet::new(),
-            coros: HashSet::new(),
             catch_depth: 0,
             body_depth: 0,
             top_level: true,
-            static_ctx: true,
             debug,
             projected,
             subst_depth: 0,
@@ -1607,7 +1590,10 @@ impl Compiler {
         // The same, for the procedures a `namespace eval` block defines, under
         // the qualified names they take.
         crate::cmd_namespace::prescan_script(&mut c.procs, script, &start);
-        crate::coro::prescan(&mut c.coros, script);
+        let mut coros = HashSet::new();
+        crate::coro::prescan(&mut coros, script);
+        let replaced = coros.into_iter().filter(|name| c.procs.contains_key(name));
+        c.runtime.extend(replaced.collect::<Vec<_>>());
         c.script_value(script)?;
         let end = c.b.current_pos();
         c.note_namespace(0, end + 1);
@@ -2334,14 +2320,12 @@ impl Compiler {
         emit: impl FnOnce(&mut Self) -> Result<(), CompileError>,
     ) -> Result<(), CompileError> {
         let outer = std::mem::replace(&mut self.top_level, false);
-        let outer_static = std::mem::replace(&mut self.static_ctx, false);
         self.body_depth += 1;
         let container = self.emap.enter_body(self.scope.is_some());
         let result = emit(self);
         self.emap.leave_body(container);
         self.body_depth -= 1;
         self.top_level = outer;
-        self.static_ctx = outer_static;
         result
     }
 
@@ -2591,6 +2575,8 @@ impl Compiler {
         "array",
         "dict",
         "unset",
+        "coroinject",
+        "coroprobe",
         "coroutine",
         "yield",
         "yieldto",
@@ -2793,9 +2779,9 @@ impl Compiler {
             "array" => self.cmd_array(args),
             "dict" => self.cmd_dict(args),
             "unset" => self.cmd_unset(args),
-            "coroutine" => self.cmd_coroutine(args),
-            "yield" => self.cmd_yield(args),
-            "yieldto" => self.cmd_yieldto(args),
+            "coroutine" | "yield" | "yieldto" | "coroinject" | "coroprobe" => {
+                self.cmd_coro(name, args)
+            }
             // ── the event loop and the scope commands ───────────────────
             // One block, so that the modules behind it merge as one change.
             // `info` moved here from `crate::coro`, which owned it when
@@ -2938,9 +2924,6 @@ impl Compiler {
             // ── end of the namespace block ───────────────────────────────
             // The command an inline `rust { ... }` block was rewritten into.
             name if name == crate::rust_ffi::COMPILE_COMMAND => self.cmd_rust_compile(args),
-            // A coroutine's context command. Its name is refused to `proc`, so
-            // there is never both a procedure and a coroutine to choose from.
-            other if self.coros.contains(other) => self.call_coro(other, args),
             // A name some `proc` outside the script's top level defines. It
             // answers only once that `proc` has run, so the call resolves in
             // the run-time command table — even when a top-level `proc` of the
@@ -3232,7 +3215,10 @@ impl Compiler {
             self.push_empty();
             return Ok(());
         }
-        self.expr(&parsed)?;
+        let entered = self.emap.enter_expression(args[0].pos.0 as usize);
+        let compiled = self.expr(&parsed);
+        self.emap.leave_expression(entered);
+        compiled?;
         if !self.yields_number(&parsed) || Self::nan_literal_result(&parsed) {
             self.emit(Op::Extended(ext::CANON, 0), 0);
         }
@@ -3383,7 +3369,11 @@ impl Compiler {
         self.literal_of(cond, "condition")?;
         self.literal_bodies([body])?;
         let script = self.body_of(body)?;
-        self.rotated_loop(|c| c.emit_body(&script), |_| Ok(()), |c| c.expr_word(cond))?;
+        self.rotated_loop(
+            |c| c.labelled_body(&script, "\"while\" body line"),
+            |_| Ok(()),
+            |c| c.expr_word(cond),
+        )?;
         // A loop's own value is empty.
         self.push_empty();
         Ok(())
@@ -3731,7 +3721,9 @@ impl Compiler {
         let text = self.literal_of(word, "script body")?.to_string();
         // The body's lines count from the container it ends up in, which is
         // where tclsh reports them; see `crate::errinfo::Builder::body_base`.
-        let (base, abs) = self.emap.body_base(word.pos.0 as usize);
+        let (base, abs) = self
+            .emap
+            .body_base(word.pos.0 as usize, self.scope.is_some());
         match crate::parser::parse(&text) {
             Ok(mut script) => {
                 script.base = crate::parser::Base(Some(base as u32));
@@ -3766,6 +3758,13 @@ impl Compiler {
     }
 
     /// Emit a body for its effect, leaving the stack as it was found.
+    /// [`Compiler::emit_body`] for a body the command calls `label` when an error
+    /// leaves it ([`crate::errinfo::Builder::label`]).
+    pub(crate) fn labelled_body(&mut self, body: &Body, label: &str) -> Result<(), CompileError> {
+        self.emap.label = Some(label.to_string());
+        self.emit_body(body)
+    }
+
     pub(crate) fn emit_body(&mut self, body: &Body) -> Result<(), CompileError> {
         match body {
             Body::Script(script) => self.nested_effect(script),
@@ -3817,7 +3816,12 @@ impl Compiler {
                 // refusal is, so a condition control never reaches costs nothing.
                 self.raise_at_run_time("domain error: argument not in valid range")
             }
-            Ok(parsed) => self.condition(&parsed),
+            Ok(parsed) => {
+                let entered = self.emap.enter_expression(word.pos.0 as usize);
+                let compiled = self.condition(&parsed);
+                self.emap.leave_expression(entered);
+                compiled
+            }
             Err(e) => {
                 // The raise carries the wording, the `in expression …` context
                 // and the line exactly as the refusal carried them.

@@ -439,14 +439,14 @@ approximated, and nothing is silently mis-run.
   through one extension op, emitted only where the value could be a string so that
   a counted loop's test stays native and traceable (`src/runtime.rs`,
   `src/compiler.rs`).
-- **Coroutines.** `coroutine`, `yield`, `yieldto`, `info coroutine` and the
-  lifecycle of a context command (`src/coro.rs`). A coroutine is a second
-  `fusevm::VM` over the same chunk, suspended by the halt-and-request mechanism
-  fusevm's scheduler is built on; the driver in `src/runtime.rs` owns the
-  transfer and the one global variable table every context shares. A body may
-  suspend at any depth, inside a loop, and inside an open `catch` region; an
-  error that escapes a body deletes the coroutine and is reported to whatever
-  resumed it.
+- **Coroutines.** `coroutine`, `yield`, `yieldto`, `coroinject`, `coroprobe` and
+  `info coroutine` (`src/coro.rs`). A coroutine runs any command on a native
+  stack of its own (`corosensei`), so it may suspend at any depth: inside `eval`,
+  `uplevel`, `apply`, a method, a `catch` or a `try`. What a context holds beside
+  that stack — its call frames, its variable views, its log of commands — is
+  exchanged with the resumer's at each transfer. Its command is an entry in the
+  interpreter's command table: `rename` moves it, and deleting it unwinds the
+  suspended stack without running any more of the script.
 - **Interpreter state and `eval`.** `Interp` holds the variables of a session
   between evaluations, keyed by name, with a source-keyed cache of the chunks
   compiled for it (`src/cache.rs`). `eval` compiles and runs a script built at
@@ -722,21 +722,10 @@ approximated, and nothing is silently mis-run.
   is arbitrary Rust with no Cranelift lowering. Lowering their state to native
   ops is the fix. A counted `while` or `for` loop does reach a compiled trace
   now, wherever its variables live — see the "Implemented" entry above.
-- **Ahead-of-time compilation of `catch` or a coroutine.** Both are driven from
-  outside `VM::run`, and fusevm's ahead-of-time entry owns the run, so `--aot`
+- **Ahead-of-time compilation of `catch` or a coroutine.** Both need the driver
+  around `VM::run`, and fusevm's ahead-of-time entry owns the run, so `--aot`
   refuses the script rather than compiling one that would turn a caught error
   into a fatal one.
-- **`yield` inside a script run by `eval`, `uplevel` or `apply`.** tclsh
-  suspends the coroutine from inside the nested script and resumes into the
-  middle of it. Here the nested script runs a machine of its own, several Rust
-  frames below the VM that would have to park, and that VM saves only its own
-  state — the nested machine is not part of it — so a resumption could not come
-  back to where the script left off. Refused, in those words, rather than
-  approximated: every approximation loses whatever the nested script had set, at
-  a yield, silently. A `yield` that is in no coroutine at all still reports the
-  reference interpreter's `yield can only be called in a coroutine`, and an
-  `eval` inside a coroutine that does not yield is unaffected
-  (`tests/frame_differential.rs`).
 - **The error dictionary is the common shapes' exact, not every shape's.**
   `catch {…} m o` carries `-code`, `-level`, `-errorstack`, `-errorcode`,
   `-errorinfo` and `-errorline`, and `::errorInfo` and `::errorCode` are set
@@ -770,17 +759,14 @@ approximated, and nothing is silently mis-run.
   - An operator whose operands are all literals fails "invoked from within",
     as tclsh's compile-time fold does, but its `-errorstack` is not tclsh's
     `INNER {syntax …}` and its options are not in that fold's order.
-  - `(-compare command)`, `(-command substitution computation script)` and the
-    other contexts the commands that call back into the interpreter add are not
-    logged, and an error raised by such a callback loses the record of the
-    callback.
-  - `catch {tailcall …}` and the record of an error a coroutine raises are not
-    modelled.
-  - A `-errorinfo` ends with the container of the command the `catch` is in
-    only in the forms above; an error that is *uncaught* at a script's top
-    level is still printed as the message and `(file … line N)` alone, not as
-    the full record tclsh prints, because tclsh evaluates the commands of a
-    script it runs command by command and logs every `[…]` level of them.
+  - `(-command substitution computation script)` and the other contexts the
+    commands that call back into the interpreter add are not logged, apart from
+    `lsort`'s `(-compare command)`.
+  - `catch {tailcall …}` is not modelled, and the `-errorstack` of an error a
+    coroutine raises can name its first command as `invokeStk1` where tclsh has
+    the bare words, or carry a `CALL` twice.
+  - An error an execution `enter` trace raises is reported against the traced
+    command rather than the trace.
   - tclsh compiles `foreach`, `lmap`, `dict for`/`map`/`with`/`update` and
     `try` only inside a procedure body, where they log no container of their
     own; this frontend follows that rule by whether the command was lowered
@@ -838,38 +824,10 @@ approximated, and nothing is silently mis-run.
   `-unknown` is refused when called. The ensemble command is looked up from the
   global namespace, so one created inside a namespace under a relative
   `-command` name is reached by its qualified name.
-- **`coroprobe` and `coroinject`.** Inspecting or injecting a command into a
-  suspended coroutine is not implemented; both are `invalid command name`.
-  Deleting a coroutine by destroying its command is not either: `rename` is
-  implemented now, but a coroutine's command is not in the registry `rename`
-  operates on, so `rename c {}` for a coroutine `c` is `can't rename "c":
-  command doesn't exist`. A coroutine goes away when its body ends.
-- **Coroutines of anything but a procedure of the script.** `coroutine`'s name
-  and command are literals, its command is one of the script's own procedures
-  (or an `apply` of a literal lambda, which is compiled as a procedure filed
-  under a name no script can type), and the command appears at the top level of a script or in a command
-  substitution in one, because the name has to be known to every call site and
-  the body is entered through the chunk's sub table. `yieldto` at a command that
-  is not a coroutine of the script is refused: it would have to evaluate that
-  command in the resumer's context, which this frontend cannot do.
-- **Coroutines of a procedure a conditional `proc` defines.** `coroutine c gen
-  3` needs `gen`'s signature while the `coroutine` command is lowered — the
-  actual arguments are arranged by the call site — and needs a sub-table entry
-  to position the fresh VM at. A `proc` away from the top level supplies
-  neither: its signature is carried as text for run time, and it registers no
-  sub entry, because two conditional definitions may share a name and
-  `Chunk::find_sub` answers with whichever was registered first. So `if {1}
-  {proc gen {n} {…}}` followed by `coroutine c gen 3` is `invalid command name
-  "gen"`, raised when the `coroutine` command runs. It works in tclsh. The two
-  halves have the same fix: a coroutine entered through the run-time command
-  table rather than through the sub table.
-- **A coroutine of a procedure the script defines twice at its top level** is
-  `invalid command name`: neither body is the one the name stands for until the
-  script runs, so neither has the sub-table entry a coroutine is entered through.
-- **A coroutine of a top-level procedure some conditional `proc` also
-  redefines.** The coroutine is positioned at the *top-level* body, since that
-  is the one with a sub-table entry, even when a conditional definition of the
-  same name ran later and every ordinary call site would reach the newer one.
+- **A `return -code break` out of a coroutine created at a script's top level**
+  and resumed from a loop ends the loop; tclsh answers `invoked "break" outside
+  of a loop`, as it does not where a procedure created the coroutine.
+- **A coroutine named by the empty string** is refused; tclsh creates it.
 - **The `info` subcommands that name machinery this frontend has none of.**
   `cmdcount` needs a count this frontend does not keep, `cmdtype` a command
   type it does not record, and `info errorstack` naming an interpreter a
@@ -947,13 +905,6 @@ approximated, and nothing is silently mis-run.
   spells (`src/cmd_list.rs`, ported from `TclNewArithSeriesObj` and
   `UpdateStringOfArithSeries`), so a series too long to hold runs out of time
   or memory instead.
-- **A coroutine created or resumed with `{*}`.** A coroutine lives on the
-  evaluation that created it — its context command is in that driver's table, not
-  in the interpreter's — so both halves miss when the command is expanded.
-  `coroutine {*}{c gen 3}` is `invalid command name "gen"`, because the command is
-  reached by evaluating the rebuilt words and the procedure's entry point is in
-  another chunk than the one the coroutine's VM would run; resuming with `{*}{c}`
-  finds no procedure and no Tk command. Written out, both are compiled and work.
 - **A cross-chunk call costs native stack, and is counted against the recursion
   limit.** A procedure reached from a chunk other than its own runs on a VM of its
   own, which is a nested evaluation like `eval`'s and spends the same kind of
@@ -1186,10 +1137,8 @@ approximated, and nothing is silently mis-run.
   the order written, and the command they spell is compiled when it runs, where
   every word is literal. Inside a procedure it runs against the frame, so the
   variables it writes are the body's own, and return codes cross it unchanged.
-  What is still refused is the commands a nested script cannot do for the frame:
-  a computed `coroutine`, `yield` or `yieldto` word, and a computed name after
-  `global` or `variable`, which this compiler records against the body it is
-  lowering.
+  What is still refused is a computed name after `global` or `variable`, which
+  this compiler records against the body it is lowering.
 
   A single computed variable *name* is no longer among them. `set $n`,
   `set $n v`, `incr $n ?by?`, `append $n …`, `lappend $n …`, `unset $n` and
@@ -1209,6 +1158,14 @@ approximated, and nothing is silently mis-run.
   parser binds it, and the `format` conversions the runtime answers to.
 
 ## Divergences from tclsh where behavior *is* implemented
+
+- **`incr` of a variable holding a computed double adds to it.** `set b [expr
+  {1.5}]; incr b` is 2.5 where tclsh says `expected integer but got "1.5"`; a
+  double written out (`set b 1.5`) is refused in both. `incr` lowers to a native
+  `Op::Add`, which fusevm answers itself for an integer and a double without
+  consulting the numeric hook, and an extension op in its place would keep every
+  counted loop out of the tracing tier. It needs fusevm to hand a sited `Add`
+  with a double operand to the hook.
 
 The first few are not fuzzer findings — four belong to the event loop and four to
 `encoding` — and they are listed first because each is a deliberate decision with
@@ -1247,14 +1204,6 @@ the measurement behind it.
   case-insensitivity is macOS's, not Tcl's — the same tclsh on a case-sensitive
   filesystem refuses both — so this frontend matches names exactly, which is what
   tclsh does wherever the filesystem is not answering for it.
-- **`vwait` notices a write by comparing values, not by tracing them.** Tcl puts
-  a write trace on the variable (`Tcl_TraceVar2`, `generic/tclEvent.c:1604`).
-  There is no variable trace here, so `vwait` records what the variable held when
-  the wait began and compares after every pass. A write that stores *the value
-  that was already there* therefore does not end the wait — `set ::d 0; after 0
-  {set ::d 0}; vwait ::d` waits on where tclsh returns. Every other write is
-  noticed, including a first assignment to a variable that did not exist and an
-  `unset`.
 - **`vwait` on something nothing can write answers where tclsh hangs.** This one
   runs the other way: `Tcl_VwaitObjCmd` reports `can't wait for
   variable(s)/channel(s): would wait forever` when `Tcl_DoOneEvent` answers 0
@@ -1262,12 +1211,6 @@ the measurement behind it.
   CFRunLoop blocks with no timeout. Measured: `vwait neverset` under tclsh 9.0.4
   had to be killed after five seconds, with stdin both a terminal and
   `/dev/null`. tclrs raises Tcl's own message instead of entering the wait.
-- **An `after` script's failure prints two lines where tclsh prints four.**
-  `AfterProc` hands the error to `Tcl_BackgroundException`, which prints the
-  message, the `while executing` stack that produced it, and then
-  `    ("after" script)`. There is no error stack in this frontend, so the
-  message and the `("after" script)` line are printed and the middle is not
-  invented. Both go to stderr and the run continues, as tclsh's does.
 - **`info locals` lists the locals the compiler has reached, not the ones that
   exist.** A slot is allocated the first time a name is lowered, and lowering
   follows the body's text, so the answer is "the parameters, plus every local

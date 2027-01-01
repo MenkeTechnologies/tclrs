@@ -2,13 +2,13 @@
 # seed: 1   case: 00094   depth: 3   generator: scripts/fuzz/gen.tcl   shrink: 22 -> 3 lines in 3 round(s), 54/400 candidates checked
 # verdict: PASS	failed alike	
 # tclsh: 9.0.4
-# tclrs: tclrs 0.4.1
+# tclrs: tclrs 0.4.13
 # tclsh-status: 1
 # tclsh-stdout: 
 # tclsh-stderr: expected integer but got a list\n
 # tclrs-status: 1
 # tclrs-stdout: 
-# tclrs-stderr: expected integer but got a list\n
+# tclrs-stderr: expected integer but got a list\n    invoked from within\n"format %b {1 2 3}"\n    ("default" arm line 1)\n    invoked from within\n"switch -glob -- {cost$} {a* {puts -nonewline $s4; while {$w12 < 5} {incr w12; puts $}} {[ab]*} {unset s4} default {catch {foreach e15 "x" {puts [p8 ];..."\n    (file "target/fuzz/work/record/driven.tcl" line 23)\n
 #
 # The case itself is the sibling .tcl file. It is run spliced into
 # scripts/fuzz/drive.tcl, which is what the captured output above is of.

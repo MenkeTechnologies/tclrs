@@ -2,13 +2,13 @@
 # seed: 1   case: 00134   depth: 3   generator: scripts/fuzz/gen.tcl   shrink: 17 -> 3 lines in 3 round(s), 54/400 candidates checked
 # verdict: PASS	failed alike	
 # tclsh: 9.0.4
-# tclrs: tclrs 0.4.1
+# tclrs: tclrs 0.4.13
 # tclsh-status: 1
 # tclsh-stdout: 
 # tclsh-stderr: cannot use floating-point value "1.0e-7" as left operand of ">>"\n
 # tclrs-status: 1
 # tclrs-stdout: 
-# tclrs-stderr: cannot use floating-point value "1.0e-7" as left operand of ">>"\n
+# tclrs-stderr: cannot use floating-point value "1.0e-7" as left operand of ">>"\n    while executing\n"if {1.0e-7 >> 0} {set v7 $s1} elseif {"10" lt "b"} {set v8 {hello world}; while {$w9 < 3} {incr w9; while {$w10 < 1} {incr w10; puts [string cat 1 0d9..."\n    (file "target/fuzz/work/record/driven.tcl" line 22)\n
 #
 # The case itself is the sibling .tcl file. It is run spliced into
 # scripts/fuzz/drive.tcl, which is what the captured output above is of.

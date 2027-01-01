@@ -2,13 +2,13 @@
 # seed: 1   case: 00132   depth: 3   generator: scripts/fuzz/gen.tcl
 # verdict: PASS	failed alike	
 # tclsh: 9.0.4
-# tclrs: tclrs 0.4.1
+# tclrs: tclrs 0.4.13
 # tclsh-status: 1
 # tclsh-stdout: 
 # tclsh-stderr: cannot use non-numeric string "b" as left operand of "^"\n
 # tclrs-status: 1
 # tclrs-stdout: 
-# tclrs-stderr: cannot use non-numeric string "b" as left operand of "^"\n
+# tclrs-stderr: cannot use non-numeric string "b" as left operand of "^"\n    invoked from within\n"expr {"b" ^ 1}"\n    ("while" body line 1)\n    invoked from within\n"while {$w12 < 1} {incr w12; switch -exact -- [format %s a*b] {a* {puts [string compare 1000 1]; error {$}} default {puts [p4 [expr {"b" ^ 1}] hello 25..."\n    (file "target/fuzz/work/record/driven.tcl" line 23)\n
 #
 # The case itself is the sibling .tcl file. It is run spliced into
 # scripts/fuzz/drive.tcl, which is what the captured output above is of.

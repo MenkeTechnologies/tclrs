@@ -463,21 +463,12 @@ fn a_syntax_error_is_located_at_the_command_that_failed() {
     );
 }
 
-/// A failure inside a PROCEDURE body carries no `(file … line N)` line, because
-/// the line it would carry is not the one tclsh names.
+/// A failure inside a PROCEDURE body is located by the call that led to it.
 ///
 /// tclsh's `(file …)` always names the top-level command that was running,
-/// which for a failure inside a procedure is the CALL. The line a call op
-/// carries inside a body is the body's own: a three-line procedure called from
-/// line 10 reported `line 3` here, where tclsh reports `(procedure "p" line 3)`
-/// for that position and `(file … line 10)` for the file. Printing the body's
-/// line under a `(file …)` label is a wrong answer; printing none is the
-/// documented one, and is what every other run-time failure inside a procedure
-/// already did (`error`, a division by zero, an unset variable).
-///
-/// What this must NOT do is stop locating a top-level failure, so both halves
-/// are checked: tclsh's own location line is compared verbatim where tclrs
-/// prints one, and tclrs must print one for every top-level case here.
+/// which for a failure inside a procedure is the CALL; the body's own line is in
+/// `(procedure "p" line 3)`. The whole report is compared for those, and for a
+/// top-level failure the location line.
 #[test]
 fn a_failure_inside_a_procedure_is_not_given_the_bodys_line() {
     let Some(tclsh) = tclsh() else {
@@ -498,7 +489,7 @@ fn a_failure_inside_a_procedure_is_not_given_the_bodys_line() {
     };
 
     // Inside a procedure, reached through each construct that can call one.
-    let unlocated: &[&str] = &[
+    let in_procedure: &[&str] = &[
         "proc p {} { nosuch }\np\n",
         "proc p {} { nosuch }\nforeach x 1 { p }\n",
         "proc p {} { nosuch }\nswitch -exact b { default { p } }\n",
@@ -515,8 +506,8 @@ fn a_failure_inside_a_procedure_is_not_given_the_bodys_line() {
     ];
 
     let mut failures = Vec::new();
-    for (i, program) in unlocated.iter().chain(located_cases).enumerate() {
-        let top = i >= unlocated.len();
+    for (i, program) in in_procedure.iter().chain(located_cases).enumerate() {
+        let top = i >= in_procedure.len();
         let path = dir.join(format!("tclrs-procloc-{}-{i}.tcl", std::process::id()));
         std::fs::write(&path, program).expect("write program");
         let want = run(tclsh.as_os_str(), &path);
@@ -530,10 +521,9 @@ fn a_failure_inside_a_procedure_is_not_given_the_bodys_line() {
             (true, other) => failures.push(format!(
                 "top level:\n{program}  tclsh:\n{want}  tclrs located: {other:?}"
             )),
-            // Inside a procedure, tclrs prints no location at all.
-            (false, None) => {}
-            (false, Some(line)) => failures.push(format!(
-                "in a procedure:\n{program}  tclsh:\n{want}  tclrs located: {line}"
+            (false, _) if got == want => {}
+            (false, _) => failures.push(format!(
+                "in a procedure:\n{program}  tclsh:\n{want}  tclrs:\n{got}"
             )),
         }
     }

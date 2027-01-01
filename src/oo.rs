@@ -2078,6 +2078,15 @@ fn run_proc(
 /// the command that invoked it.
 type MethodCall = ((crate::procs::ChunkKey, usize), Vec<String>);
 
+/// The method bodies running on one native stack ([`crate::coro`]).
+#[derive(Default)]
+pub(crate) struct MethodCalls(Vec<MethodCall>);
+
+/// Exchange the method bodies running with `parked`, as the running stack changes.
+pub(crate) fn exchange_method_calls(parked: &mut MethodCalls) {
+    METHOD_CALLS.with(|c| std::mem::swap(&mut *c.borrow_mut(), &mut parked.0));
+}
+
 thread_local! {
     /// The method bodies running, innermost last.
     static METHOD_CALLS: std::cell::RefCell<Vec<MethodCall>> =
@@ -2960,6 +2969,8 @@ fn delete_object(interp: &Shared, vm: &mut VM, id: Id) {
     }
     let prefix = format!("{}::", store_key(&o.ns));
     globals.retain(|k, _| !k.starts_with(&prefix));
+    drop(state);
+    crate::coro::reap(interp);
 }
 
 /// `rename obj {}`: the object is destroyed, its destructor's error dropped.

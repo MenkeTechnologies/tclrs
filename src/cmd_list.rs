@@ -25,7 +25,9 @@ use crate::assoc::Target;
 use crate::compiler::{ext, CompileError, Compiler, Place};
 use crate::list;
 use crate::parser::Word;
-use crate::runtime::{place_at, place_of, take_var, to_tcl_string, var_cell, Num, Shared};
+use crate::runtime::{
+    place_at, place_of, take_var, to_tcl_string, var_cell, Num, Shared, TclError,
+};
 
 // ── compiling ────────────────────────────────────────────────────────────
 
@@ -524,10 +526,14 @@ fn lindex_op(values: &[Value]) -> Result<String, String> {
 /// calling frame's, because `Tcl_EvalObjv` invokes a *command*: a procedure it
 /// names has a frame of its own, and a global it reads is a global. Projecting
 /// the caller's frame here instead would hide exactly those globals.
-pub(crate) fn lsort_op(interp: &Shared, vm: &mut VM, arg: u8) -> Result<(), String> {
+pub(crate) fn lsort_op(interp: &Shared, vm: &mut VM, arg: u8) -> Result<(), TclError> {
     let mut args: Vec<String> = (0..arg).map(|_| to_tcl_string(&vm.pop())).collect();
     args.reverse();
-    let result = crate::runtime::at_global(interp, vm, |interp| lsort(&args, Some(interp)))?;
+    let result = crate::runtime::at_global(interp, vm, |interp| {
+        let failed = RefCell::new(None);
+        crate::coro::unsuspendable(|| lsort(&args, Some((interp, &failed))))
+            .map_err(|msg| failed.take().unwrap_or_else(|| TclError::plain(msg)))
+    })?;
     vm.push(Value::Str(Arc::new(result)));
     Ok(())
 }
@@ -1660,7 +1666,7 @@ pub(crate) enum Comparator<'a> {
         /// has failed, "so as to preserve the error message", and this is that
         /// state: once it is set the sort finishes without calling out again
         /// and the command reports what is in here.
-        failed: RefCell<Option<String>>,
+        failed: &'a RefCell<Option<TclError>>,
     },
 }
 
@@ -1685,8 +1691,8 @@ impl Comparator<'_> {
         words.push(y.clone());
         match call(interp, &words) {
             Ok(order) => order.cmp(&0),
-            Err(msg) => {
-                *failed.borrow_mut() = Some(msg);
+            Err(e) => {
+                *failed.borrow_mut() = Some(e);
                 std::cmp::Ordering::Equal
             }
         }
@@ -1696,7 +1702,7 @@ impl Comparator<'_> {
     fn failure(&self) -> Option<String> {
         match self {
             Comparator::Builtin => None,
-            Comparator::Command { failed, .. } => failed.borrow().clone(),
+            Comparator::Command { failed, .. } => failed.borrow().as_ref().map(|e| e.msg.clone()),
         }
     }
 }
@@ -1709,13 +1715,14 @@ impl Comparator<'_> {
 /// same route `{*}` expansion takes. The result must be an `int`:
 /// `TclGetIntFromObj` failing for any reason — a non-number, or one past the
 /// range — is reported with `SortCompare`'s single message.
-fn call(interp: &Shared, words: &[String]) -> Result<i32, String> {
-    let value = crate::runtime::run_source(interp, &list::join(words)).map_err(|e| e.msg)?;
+fn call(interp: &Shared, words: &[String]) -> Result<i32, TclError> {
+    let value = crate::runtime::run_source(interp, &list::join(words))
+        .map_err(|e| e.labelled(|_| "(-compare command)".to_string()))?;
     let text = crate::runtime::to_tcl_string(&value);
     list::wide(&text)
         .ok()
         .and_then(|n| i32::try_from(n).ok())
-        .ok_or_else(|| "-compare command returned non-integer result".to_string())
+        .ok_or_else(|| TclError::plain("-compare command returned non-integer result"))
 }
 
 /// The collation key one element sorts by.
@@ -1972,7 +1979,10 @@ fn lsort_stride(
     Ok(list::join(&out))
 }
 
-fn lsort(args: &[String], interp: Option<&Shared>) -> Result<String, String> {
+fn lsort(
+    args: &[String],
+    caller: Option<(&Shared, &RefCell<Option<TclError>>)>,
+) -> Result<String, String> {
     let mut data = DataType::Ascii;
     let mut command: Vec<String> = Vec::new();
     let mut increasing = true;
@@ -2050,11 +2060,11 @@ fn lsort(args: &[String], interp: Option<&Shared>) -> Result<String, String> {
 
     // The comparison the sort will use. `-command` without an interpreter to
     // run it in cannot happen: the op that has one is the only lowering.
-    let cmp = match (data, interp) {
-        (DataType::Command, Some(interp)) => Comparator::Command {
+    let cmp = match (data, caller) {
+        (DataType::Command, Some((interp, failed))) => Comparator::Command {
             interp,
             prefix: command,
-            failed: RefCell::new(None),
+            failed,
         },
         _ => Comparator::Builtin,
     };

@@ -2,13 +2,13 @@
 # seed: 1   case: 00240   depth: 3   generator: scripts/fuzz/gen.tcl   shrink: 17 -> 3 lines in 3 round(s), 40/400 candidates checked
 # verdict: PASS	failed alike	
 # tclsh: 9.0.4
-# tclrs: tclrs 0.4.1
+# tclrs: tclrs 0.4.13
 # tclsh-status: 1
 # tclsh-stdout: 
 # tclsh-stderr: cannot use non-numeric string "a" as right operand of "+"\n
 # tclrs-status: 1
 # tclrs-stdout: 
-# tclrs-stderr: cannot use non-numeric string "a" as right operand of "+"\n
+# tclrs-stderr: cannot use non-numeric string "a" as right operand of "+"\n    while executing\n"if {($v7) + ("a")} {set w8 0; while {$w8 < 1} {incr w8; if {$v7 * -1.5} {continue}}; puts -nonewline $v7} elseif {2 / $v7} {}"\n    (file "target/fuzz/work/record/driven.tcl" line 23)\n
 #
 # The case itself is the sibling .tcl file. It is run spliced into
 # scripts/fuzz/drive.tcl, which is what the captured output above is of.

@@ -2,13 +2,13 @@
 # seed: 1   case: 00377   depth: 3   generator: scripts/fuzz/gen.tcl   shrink: 12 -> 4 lines in 2 round(s), 53/400 candidates checked
 # verdict: PASS	failed alike	
 # tclsh: 9.0.4
-# tclrs: tclrs 0.4.1
+# tclrs: tclrs 0.4.13
 # tclsh-status: 1
 # tclsh-stdout: 
 # tclsh-stderr: 0o17\n
 # tclrs-status: 1
 # tclrs-stdout: 
-# tclrs-stderr: 0o17\n
+# tclrs-stderr: 0o17\n    while executing\n"error 0o17"\n    ("default" arm line 1)\n    invoked from within\n"switch -exact -- [string length {a b c}] {a* {if {"b" gt 1} {foreach e8 {hello world} {set d9 [dict create 255 "x" 0x1f 5]; break}}; if {$s2 << 2} {fo..."\n    (file "target/fuzz/work/record/driven.tcl" line 24)\n
 #
 # The case itself is the sibling .tcl file. It is run spliced into
 # scripts/fuzz/drive.tcl, which is what the captured output above is of.

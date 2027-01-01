@@ -124,6 +124,23 @@ pub(crate) struct After {
     script: String,
     /// `None` for an idle handler, which has no deadline.
     due: Option<Instant>,
+    /// Where the handler stands among every one ever queued.
+    serial: u64,
+}
+
+/// An error no script was there to catch, waiting for the loop to be idle
+/// (`Tcl_BackgroundException`, `generic/tclEvent.c`).
+struct BackgroundError {
+    msg: String,
+    info: String,
+    code: String,
+    serial: u64,
+}
+
+/// What an idle pass is to run next.
+enum Idle {
+    Script(String),
+    Error(BackgroundError),
 }
 
 /// Every `after` script an interpreter has that has not yet run, newest first.
@@ -140,6 +157,9 @@ pub(crate) struct Afters {
     /// The next id. Tcl's counter is per thread and starts at zero
     /// (`generic/tclTimer.c:849-850`).
     next_id: u64,
+    /// Oldest first.
+    errors: std::collections::VecDeque<BackgroundError>,
+    next_serial: u64,
 }
 
 impl Afters {
@@ -147,7 +167,16 @@ impl Afters {
     fn register(&mut self, script: String, due: Option<Instant>) -> String {
         let id = self.next_id;
         self.next_id += 1;
-        self.queue.insert(0, After { id, script, due });
+        let serial = self.serial();
+        self.queue.insert(
+            0,
+            After {
+                id,
+                script,
+                due,
+                serial,
+            },
+        );
         format!("after#{id}")
     }
 
@@ -186,13 +215,29 @@ impl Afters {
         due.into_iter().map(|(_, _, script)| script).collect()
     }
 
-    /// The oldest idle handler, removed from the queue. `Tcl_DoWhenIdle`
-    /// appends to the tail of the idle list (`generic/tclTimer.c:568-590`) and
-    /// `TclServiceIdle` runs from the head, so the oldest runs first — which is
-    /// the *end* of this newest-first queue.
-    fn take_idle(&mut self) -> Option<String> {
-        let at = self.queue.iter().rposition(|a| a.due.is_none())?;
-        Some(self.queue.remove(at).script)
+    fn serial(&mut self) -> u64 {
+        self.next_serial += 1;
+        self.next_serial
+    }
+
+    /// The oldest idle handler queued before `bound`, removed from its queue.
+    ///
+    /// `Tcl_DoWhenIdle` appends to the tail of the idle list
+    /// (`generic/tclTimer.c:568-590`) and `TclServiceIdle` runs from the head, so
+    /// the oldest runs first — which is the *end* of this newest-first queue. One
+    /// call of it runs every handler that was there when it began, which is what
+    /// `bound` is for.
+    fn take_idle(&mut self, bound: u64) -> Option<Idle> {
+        let script = self.queue.iter().rposition(|a| a.due.is_none());
+        let script_at = script.map_or(u64::MAX, |at| self.queue[at].serial);
+        let error_at = self.errors.front().map_or(u64::MAX, |e| e.serial);
+        if script_at.min(error_at) >= bound {
+            None
+        } else if error_at < script_at {
+            self.errors.pop_front().map(Idle::Error)
+        } else {
+            script.map(|at| Idle::Script(self.queue.remove(at).script))
+        }
     }
 
     /// When the earliest pending timer comes due.
@@ -361,10 +406,10 @@ pub(crate) fn update_op(interp: &Shared, vm: &mut VM, argc: u8) -> Result<(), Tc
 /// soon as it has serviced one thing. `vwait` with no argument is `update` in
 /// Tcl 9 (`generic/tclEvent.c:1721-1728`), which is where this sends it.
 ///
-/// **How the write is noticed.** Tcl puts a write trace on the variable. There
-/// is no variable trace here, so the value is compared against the one the
-/// variable held when the wait began: a write that stores what was already
-/// there does not end the wait. Recorded in BUGS.md.
+/// **How the write is noticed.** Tcl puts a write trace on the variable. Here the
+/// value the variable holds is given an allocation of its own before the wait,
+/// and any write, one that stores an equal value included, puts another in its
+/// place.
 pub(crate) fn vwait_op(interp: &Shared, vm: &mut VM, argc: u8) -> Result<(), TclError> {
     let args = pop_args(vm, argc);
     let name = match args.as_slice() {
@@ -394,9 +439,9 @@ pub(crate) fn vwait_op(interp: &Shared, vm: &mut VM, argc: u8) -> Result<(), Tcl
     // script's write has to reach the chunk when the wait ends. Both directions
     // are the write-back `eval` makes.
     crate::runtime::flush_globals(vm, interp);
-    let before = crate::runtime::global_value(interp, &name);
+    let held = own_value(interp, &name);
     loop {
-        if crate::runtime::global_value(interp, &name) != before {
+        if !holds(interp, &name, &held) {
             break;
         }
         if !service_one(interp, vm, flags::ALL)? {
@@ -409,6 +454,41 @@ pub(crate) fn vwait_op(interp: &Shared, vm: &mut VM, argc: u8) -> Result<(), Tcl
     crate::runtime::reseed_globals(vm, interp);
     vm.push(empty());
     Ok(())
+}
+
+/// Run `body` with the place a `vwait` name stands for: a scalar or an array's
+/// element, whichever the name spells.
+fn waited<T>(interp: &Shared, name: &str, body: impl FnOnce(Option<&mut Value>) -> T) -> T {
+    let mut state = state(interp);
+    let name = crate::cmd_namespace::store_key(name);
+    let element = name.strip_suffix(')').and_then(|n| n.split_once('('));
+    match element {
+        Some((array, key)) => match state.globals.get_mut(array) {
+            Some(Value::Hash(elements)) => body(elements.get_mut(key)),
+            _ => body(None),
+        },
+        None => body(state.globals.get_mut(name)),
+    }
+}
+
+/// What the variable `name` holds, moved to an allocation no other value shares.
+/// An array is answered as it is.
+fn own_value(interp: &Shared, name: &str) -> Option<Value> {
+    waited(interp, name, |place| {
+        let place = place?;
+        if !matches!(place, Value::Hash(_)) {
+            *place = Value::Str(std::sync::Arc::new(to_tcl_string(place)));
+        }
+        Some(place.clone())
+    })
+}
+
+/// Whether `name` still holds `held`, which [`own_value`] answered.
+fn holds(interp: &Shared, name: &str, held: &Option<Value>) -> bool {
+    waited(interp, name, |place| match (place, held) {
+        (Some(Value::Str(now)), Some(Value::Str(then))) => std::sync::Arc::ptr_eq(now, then),
+        (now, then) => now.as_deref() == then.as_ref(),
+    })
 }
 
 /// One pass of `Tcl_DoOneEvent`: service at most one thing and answer whether
@@ -431,9 +511,18 @@ fn service_one(interp: &Shared, vm: &mut VM, mask: i32) -> Result<bool, TclError
             return Ok(true);
         }
         if mask & flags::IDLE != 0 {
-            let idle = state(interp).afters.take_idle();
-            if let Some(script) = idle {
-                run_script(interp, vm, &script);
+            let bound = state(interp).afters.serial();
+            let mut serviced = false;
+            loop {
+                let idle = state(interp).afters.take_idle(bound);
+                match idle {
+                    Some(Idle::Script(script)) => run_script(interp, vm, &script),
+                    Some(Idle::Error(e)) => report_error(interp, vm, e),
+                    None => break,
+                }
+                serviced = true;
+            }
+            if serviced {
                 return Ok(true);
             }
         }
@@ -493,23 +582,70 @@ fn next_deadline(interp: &Shared, mask: i32) -> Option<Duration> {
 /// (`generic/tclTimer.c:1155-1163`).
 fn run_script(interp: &Shared, vm: &mut VM, script: &str) {
     crate::runtime::flush_globals(vm, interp);
-    let outcome = crate::runtime::run_source_at(interp, script, crate::levels::Site::root());
+    let outcome = crate::coro::unsuspendable(|| {
+        crate::runtime::run_source_at(interp, script, crate::levels::Site::root())
+    });
     crate::runtime::reseed_globals(vm, interp);
     if let Err(e) = outcome {
-        // tclsh prints the message, the stack that produced it and then
-        // `("after" script)`. There is no error stack here, so the two lines
-        // that exist are printed and the third is not invented.
-        //
         // A code that is not an error is reported by what it was. A `break` or
         // `continue` is `invoked "break" outside of a loop`, and a `return` is
         // `command returned bad code: 2` with its result run on after it —
         // measured against tclsh 9.0.4: `after 0 {return -code 7 zz}` prints
         // `command returned bad code: 2zz`.
-        let msg = match e.visible_code() {
-            crate::runtime::TCL_RETURN => format!("command returned bad code: 2{}", e.msg),
-            _ => e.escaped().msg,
+        let code = e.code_text();
+        let (msg, info) = match e.visible_code() {
+            crate::runtime::TCL_ERROR => (e.msg.clone(), e.error_info().0),
+            crate::runtime::TCL_RETURN => {
+                let msg = format!("command returned bad code: 2{}", e.msg);
+                (msg.clone(), msg)
+            }
+            _ => {
+                let msg = e.escaped().msg;
+                (msg.clone(), msg)
+            }
         };
-        eprintln!("{msg}\n    (\"after\" script)");
+        let mut state = state(interp);
+        let serial = state.afters.serial();
+        state.afters.errors.push_back(BackgroundError {
+            msg,
+            info: format!("{info}\n    (\"after\" script)"),
+            code,
+            serial,
+        });
+    }
+}
+
+/// Hand one background error to the script's `bgerror`, or print it where there
+/// is none (`TclDefaultBgErrorHandlerObjCmd`, `generic/tclEvent.c`).
+fn report_error(interp: &Shared, vm: &mut VM, error: BackgroundError) {
+    if crate::procs::defined_proc(interp, "bgerror").is_none() {
+        eprintln!("{}", error.info);
+        return;
+    }
+    crate::runtime::flush_globals(vm, interp);
+    {
+        let mut state = state(interp);
+        for (name, text) in [("errorInfo", &error.info), ("errorCode", &error.code)] {
+            let value = Value::Str(std::sync::Arc::new(text.clone()));
+            state.globals.insert(name.to_string(), value);
+        }
+    }
+    let call = crate::list::join(&["bgerror", &error.msg]);
+    let outcome = crate::coro::unsuspendable(|| {
+        crate::runtime::run_source_at(interp, &call, crate::levels::Site::root())
+    });
+    crate::runtime::reseed_globals(vm, interp);
+    match outcome {
+        // `break` out of the handler drops the errors still waiting.
+        Err(e) if e.visible_code() == crate::runtime::TCL_BREAK => {
+            state(interp).afters.errors.clear();
+        }
+        Err(e) if e.visible_code() == crate::runtime::TCL_ERROR => eprintln!(
+            "bgerror failed to handle background error.\n    Original error: {}\n    \
+             Error in bgerror: {}",
+            error.msg, e.msg
+        ),
+        _ => {}
     }
 }
 

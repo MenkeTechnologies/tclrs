@@ -71,6 +71,31 @@ pub(crate) fn unparsable_element(src: &str) -> Option<usize> {
     }
 }
 
+/// Each element with the line of `src` it begins on, counted from 1, and whether
+/// it was written as it reads, with no backslash to substitute
+/// (`TclFindElement`'s `literal`).
+pub(crate) fn elements_at(src: &str) -> Result<Vec<(String, usize, bool)>, String> {
+    let bytes = src.as_bytes();
+    let space = |from: usize| bytes[from..].iter().take_while(|&&b| is_space(b)).count();
+    let mut out = Vec::new();
+    let mut pos = space(0);
+    let mut line = 1 + newlines(&bytes[..pos]);
+    while pos < bytes.len() {
+        let (element, next) = find_element(src, pos)?;
+        let raw = src[pos..next].trim_end_matches(|c: char| is_space(c as u8));
+        let literal =
+            raw == element || raw.len() == element.len() + 2 && raw[1..raw.len() - 1] == *element;
+        out.push((element, line, literal));
+        line += newlines(&bytes[pos..next]);
+        pos = next;
+    }
+    Ok(out)
+}
+
+fn newlines(bytes: &[u8]) -> usize {
+    bytes.iter().filter(|&&b| b == b'\n').count()
+}
+
 /// The number of elements without building them.
 pub fn length(src: &str) -> Result<usize, String> {
     split(src).map(|v| v.len())

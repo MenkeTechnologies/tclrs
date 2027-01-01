@@ -2,13 +2,13 @@
 # seed: 1   case: 00326   depth: 3   generator: scripts/fuzz/gen.tcl   shrink: 14 -> 4 lines in 3 round(s), 68/400 candidates checked
 # verdict: PASS	failed alike	
 # tclsh: 9.0.4
-# tclrs: tclrs 0.4.1
+# tclrs: tclrs 0.4.13
 # tclsh-status: 1
 # tclsh-stdout: 
 # tclsh-stderr: 1.5\n
 # tclrs-status: 1
 # tclrs-stdout: 
-# tclrs-stderr: 1.5\n
+# tclrs-stderr: 1.5\n    while executing\n"error 1.5"\n    ("while" body line 1)\n    invoked from within\n"while {$w7 < 2} {incr w7; for {set f8 0} {$f8 < 2} {incr f8} {append s2 10 0; set w9 0; while {$w9 < 4} {incr w9; error 1.5; puts [lreverse -0.0]}}; c..."\n    (file "target/fuzz/work/record/driven.tcl" line 23)\n
 #
 # The case itself is the sibling .tcl file. It is run spliced into
 # scripts/fuzz/drive.tcl, which is what the captured output above is of.

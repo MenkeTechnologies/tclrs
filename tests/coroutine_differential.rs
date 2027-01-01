@@ -18,6 +18,19 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const PROGRAMS: &[&str] = &[
+    // ── created anywhere, of any command, under any name ──
+    "proc g {} {yield a\nyield b}\nif {1} {puts [coroutine c g]}\nputs [c]",
+    "proc g {} {yield}\nproc make {} {coroutine c g}\nmake\nputs <[c]>",
+    "proc g {} {yield}\nputs [catch {coroutine c g} m]\nputs <$m>",
+    "coroutine c puts hi",
+    "set n c\nproc g {} {yield 1}\nputs [coroutine $n g]",
+    "proc g {} {yield 1}\nset b g\nputs [coroutine c $b]",
+    "proc c {} {return proc}\nputs [c]\nproc g {} {yield 1\nyield 2}\nputs [coroutine c g]\nputs [c]",
+    "proc g {} {yield 1}\nputs [coroutine c g]\nproc c {} {return proc}\nputs [c]",
+    "proc g {} {yield 1}\nrename set put\ncoroutine set g\nputs <[set]>",
+    "proc g {} {puts [yieldto string cat a b]\nreturn z}\nputs [coroutine c g]\nputs [c 1 2]",
+    "proc h {} {return [info level]}\nproc g {} {yieldto h}\nputs [coroutine c g]",
+    "proc g {} {set t string\nyieldto $t cat a}\nputs [coroutine c g]\nputs [catch {c} m]\nputs $m",
     // ── generators: the value of each resumption ──
     "proc gen {} {yield\nset i 0\nwhile {$i < 3} {yield $i\nincr i}\nreturn done}\ncoroutine c gen\nputs [c]\nputs [c]\nputs [c]\nputs [c]",
     "proc allNumbers {} {yield\nset i 0\nwhile 1 {yield $i\nincr i 2}}\ncoroutine nextNumber allNumbers\nfor {set i 0} {$i < 10} {incr i} {puts \"received [nextNumber]\"}",
@@ -263,63 +276,13 @@ fn script_value_can_come_from_a_coroutine() {
     );
 }
 
-/// Constructs whose Tcl semantics this frontend does not model are refused at
-/// compile time. Approximating them would be worse than failing: a coroutine
-/// that half works corrupts the control flow of everything that resumes it.
+/// What a coroutine command refuses, by its own wording.
 #[test]
-fn unsupported_coroutine_constructs_are_refused() {
+fn coroutine_misuse_is_refused() {
     for (src, expected) in [
-        // The name has to be known to every call site, so `coroutine` may only
-        // appear where the prescan reaches it.
-        (
-            "proc g {} {yield}\nif {1} {coroutine c g}",
-            "\"coroutine\" is only supported at the top level",
-        ),
-        (
-            "proc g {} {yield}\nwhile {1} {coroutine c g}",
-            "\"coroutine\" is only supported at the top level",
-        ),
-        (
-            // The body has to be *reached* for the refusal to fire. Defining
-            // `make` no longer refuses, because tclsh does not run a procedure
-            // body until it is called and neither does this — see
-            // `a_coroutine_in_a_body_that_never_runs_costs_nothing` below. The
-            // refusal itself is unchanged, so the call is what this asserts.
-            "proc g {} {yield}\nproc make {} {coroutine c g}\nmake",
-            "\"coroutine\" is only supported at the top level",
-        ),
-        // The body is entered through the chunk's sub table, so it has to be a
-        // procedure this script defines.
         (
             "coroutine c nosuchproc",
             "invalid command name \"nosuchproc\"",
-        ),
-        (
-            "coroutine c puts hi",
-            "a coroutine of the built-in command \"puts\" is not supported",
-        ),
-        (
-            "set n c\nproc g {} {yield}\ncoroutine $n g",
-            "coroutine name must be a literal",
-        ),
-        (
-            "proc g {} {yield}\nset b g\ncoroutine c $b",
-            "coroutine command must be a literal",
-        ),
-        // One name, one meaning.
-        // Whichever command the compiler reaches first reports the clash;
-        // both names are known to both prescans before either is compiled.
-        (
-            "proc c {} {}\nproc g {} {yield}\ncoroutine c g",
-            "procedure \"c\" collides with a coroutine",
-        ),
-        (
-            "proc g {} {yield}\ncoroutine c g\nproc c {} {}",
-            "coroutine \"c\" collides with a procedure",
-        ),
-        (
-            "proc g {} {yield}\ncoroutine set g",
-            "redefining the built-in command \"set\"",
         ),
         // Argument counts, at the creation and at the commands themselves.
         (
@@ -340,21 +303,11 @@ fn unsupported_coroutine_constructs_are_refused() {
         // error in either engine.
         (
             "proc g {} {yield a b}\ncoroutine c g",
-            "wrong # args: should be \"yield ?value?\"",
+            "wrong # args: should be \"yield ?returnValue?\"",
         ),
         (
             "yieldto",
             "wrong # args: should be \"yieldto command ?arg ...?\"",
-        ),
-        // `yieldto` at a command that is not a coroutine would have to run that
-        // command in the resumer's context, which this frontend cannot do.
-        (
-            "proc g {} {yieldto string cat a}",
-            "ceding control to a command that is not a coroutine",
-        ),
-        (
-            "proc h {} {}\nproc g {} {yieldto h}",
-            "ceding control to a command that is not a coroutine",
         ),
         // `info` had exactly one subcommand when this was written, and
         // `info commands`, `info level` and `info frame` stood here as the ones
@@ -374,47 +327,4 @@ fn unsupported_coroutine_constructs_are_refused() {
             "{src:?}: expected an error mentioning {expected:?}, got {err:?}"
         );
     }
-}
-
-/// `coroutine` inside `catch` is refused, and the refusal names the rule.
-///
-/// WHERE it surfaces is not pinned: the body may be refused when the script is
-/// compiled, which fails the whole `eval`, or when the `catch` body runs, which
-/// hands `catch` an ordinary error to hold — and which of the two happens has
-/// been seen to differ between builds. Either way the construct does not run,
-/// and the message is the contract. (tclsh creates the coroutine here and
-/// `catch` returns 0; the refusal is this frontend's documented limitation.)
-#[test]
-fn the_coroutine_refusal_reaches_the_script_inside_catch() {
-    const RULE: &str = "\"coroutine\" is only supported at the top level";
-    match tclrs::eval("proc g {} {yield}\nputs [catch {coroutine c g} m]\nputs $m") {
-        // Refused when the script was compiled: the whole eval fails with it.
-        Err(e) => assert!(
-            e.contains(RULE),
-            "refused, but not for the pinned rule: {e}"
-        ),
-        // Refused when the body ran: `catch` returns 1 and holds the message.
-        Ok(out) => {
-            let mut lines = out.output.lines();
-            assert_eq!(lines.next(), Some("1"), "catch reports an error: {out:?}");
-            assert!(
-                lines.next().is_some_and(|m| m.contains(RULE)),
-                "and holds the refusal message: {out:?}"
-            );
-        }
-    }
-}
-
-/// A `yieldto` whose target is a word can only be checked when it runs, and
-/// the check is the same one: the target must be a coroutine of this script.
-#[test]
-fn a_computed_yieldto_target_is_checked_at_run_time() {
-    let err = tclrs::eval(
-        "proc g {} {set t string\nyieldto $t cat a}\ncoroutine c g\nputs [catch {c} m]\nputs $m",
-    )
-    .expect_err("should fail");
-    assert!(
-        err.contains("ceding control to a command that is not a coroutine"),
-        "got {err:?}"
-    );
 }

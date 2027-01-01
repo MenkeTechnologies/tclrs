@@ -86,9 +86,8 @@ Parameters and locals are frame slots; defaults and a trailing
 are resolved at the call site.
 .TP
 .B Coroutines
-.BR coroutine ", " yield ", " yieldto .
-A coroutine is a second VM over the same chunk, with the transfer owned by the
-driver.
+.BR coroutine ", " yield ", " yieldto ", " coroinject ", " coroprobe .
+A coroutine runs on a native stack of its own, so it may suspend at any depth.
 .TP
 .B "The event loop"
 .BR after ", " update ", " vwait .

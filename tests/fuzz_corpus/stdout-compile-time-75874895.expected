@@ -2,13 +2,13 @@
 # seed: 1   case: 00115   depth: 3   generator: scripts/fuzz/gen.tcl   shrink: 11 -> 3 lines in 2 round(s), 29/400 candidates checked
 # verdict: PASS	failed alike	
 # tclsh: 9.0.4
-# tclrs: tclrs 0.4.1
+# tclrs: tclrs 0.4.13
 # tclsh-status: 1
 # tclsh-stdout: 1.5\n
 # tclsh-stderr: missing close-brace\n
 # tclrs-status: 1
 # tclrs-stdout: 1.5\n
-# tclrs-stderr: missing close-brace\n    (file "target/fuzz/work/record/driven.tcl" line 23)\n
+# tclrs-stderr: missing close-brace\n    while executing\n"if {-7 % $s1} {"\n    (file "target/fuzz/work/record/driven.tcl" line 23)\n
 #
 # The case itself is the sibling .tcl file. It is run spliced into
 # scripts/fuzz/drive.tcl, which is what the captured output above is of.

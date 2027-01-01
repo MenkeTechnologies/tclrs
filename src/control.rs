@@ -55,7 +55,27 @@ struct Clause {
     /// The pattern's literal text, or `None` when it is a word to evaluate.
     text: Option<String>,
     word: Option<Word>,
-    body: String,
+    body: Arm,
+}
+
+/// A clause's body: its text, and the line of the script being lowered it
+/// begins on.
+#[derive(Clone)]
+struct Arm {
+    text: String,
+    line: usize,
+}
+
+impl Clause {
+    /// What `switch` calls the arm when an error leaves it: its pattern, cut at
+    /// fifty characters (`SwitchPostProc`).
+    fn label(&self) -> Option<String> {
+        const LIMIT: usize = 50;
+        let text = self.text.as_deref()?;
+        let shown: String = text.chars().take(LIMIT).collect();
+        let more = if shown.len() < text.len() { "..." } else { "" };
+        Some(format!("\"{shown}{more}\" arm line"))
+    }
 }
 
 impl Compiler {
@@ -73,13 +93,13 @@ impl Compiler {
         let body = self.body_of(body)?;
         let next = self.body_of(next)?;
 
-        self.emit_body(&start)?;
+        self.labelled_body(&start, "\"for\" initial command")?;
         // `continue` skips the rest of the body and runs the step; `break` in
         // the step terminates the loop, as `for(n)` specifies. Both fall out of
         // the rotated shape, where the step precedes the next test.
         self.rotated_loop(
-            |c| c.emit_body(&body),
-            |c| c.emit_body(&next),
+            |c| c.labelled_body(&body, "\"for\" body line"),
+            |c| c.labelled_body(&next, "\"for\" loop-end command"),
             |c| c.expr_word(test),
         )?;
         self.push_empty();
@@ -96,6 +116,8 @@ impl Compiler {
         let mut indexvar: Option<String> = None;
         // Whether a mode option was written, which a second one is refused for.
         let mut foundmode = false;
+        // Whether `--` ended the options, which `TclCompileSwitchCmd` wants.
+        let mut ended = false;
         // `switch(n)`: a leading `-` argument is an option only while at least
         // two arguments follow it — the subject and the patterns. That bound is
         // the interpreter's own (`Tcl_SwitchObjCmd` scans `i < objc-2`), and it
@@ -117,7 +139,10 @@ impl Compiler {
             let option = crate::cmd_list::option(SWITCH_OPTIONS, text)
                 .map_err(|m| self.deferrable_err(m))?;
             match SWITCH_OPTIONS[option] {
-                "--" => break,
+                "--" => {
+                    ended = true;
+                    break;
+                }
                 "-nocase" => nocase = true,
                 // A second mode option names the first one found — `-exact`
                 // when none was written yet is impossible, since the first
@@ -175,7 +200,14 @@ impl Compiler {
         let Some(subject) = args.get(i) else {
             return self.error(SWITCH_USAGE);
         };
-        let clauses = self.switch_clauses(&args[i + 1..])?;
+        let (clauses, literal) = self.switch_clauses(&args[i + 1..])?;
+        // What `TclCompileSwitchCmd` (`generic/tclCompCmdsSZ.c`) takes on. Any
+        // other `switch` evaluates its arm, as a script of its own.
+        let compiled = literal
+            && (ended || args.len() == 2)
+            && !(nocase && mode == Match::Exact)
+            && matchvar.is_none()
+            && indexvar.is_none();
 
         // The capture operand the two variables ride in: which of them was
         // given, and where each lives. Zero when neither was, in which case
@@ -212,7 +244,7 @@ impl Compiler {
                     self.emit(Op::LoadInt(x), 1);
                     self.emit(Op::Extended(crate::regexp::ext::SWITCH_CLEAR, 3), -3);
                 }
-                self.switch_body(&clause.body)?;
+                self.switch_body(clause, compiled)?;
                 break;
             }
             self.emit(Op::Dup, 1);
@@ -248,7 +280,7 @@ impl Compiler {
             self.emit(Op::Extended(ext::BOOL, 0), 0);
             let miss = self.emit(Op::JumpIfFalse(usize::MAX), -1);
             self.emit(Op::Pop, -1);
-            self.switch_body(&clause.body)?;
+            self.switch_body(clause, compiled)?;
             ends.push(self.emit(Op::Jump(usize::MAX), 0));
             let next = self.b.current_pos();
             self.b.patch_jump(miss, next);
@@ -268,10 +300,12 @@ impl Compiler {
     }
 
     /// Flatten a `switch` tail into clauses, resolving the `-` body that means
-    /// "share the next pattern's body" by repeating that body per pattern.
-    fn switch_clauses(&mut self, tail: &[Word]) -> Result<Vec<Clause>, CompileError> {
+    /// "share the next pattern's body" by repeating that body per pattern. Says
+    /// too whether every pattern and body was written as it reads.
+    fn switch_clauses(&mut self, tail: &[Word]) -> Result<(Vec<Clause>, bool), CompileError> {
         let mut patterns: Vec<(Option<String>, Option<Word>)> = Vec::new();
-        let mut bodies: Vec<String> = Vec::new();
+        let mut bodies: Vec<Arm> = Vec::new();
+        let mut literal = true;
 
         // Every refusal in this function is one `Tcl_SwitchObjCmd` makes while
         // running: an odd number of words, a `-` body with nothing after it, a
@@ -286,7 +320,7 @@ impl Compiler {
             // The grouped form: the whole tail is one list, and because braces
             // suppress substitution its patterns are literal text.
             let text = self.literal_of(&tail[0], "switch pattern list")?;
-            let elements = match list::split(text) {
+            let elements = match list::elements_at(text) {
                 Ok(elements) => elements,
                 Err(msg) => return Err(self.deferrable_err(msg)),
             };
@@ -296,19 +330,30 @@ impl Compiler {
             if !elements.len().is_multiple_of(2) {
                 return Err(self.deferrable_err("extra switch pattern with no body"));
             }
+            literal = elements.iter().all(|(_, _, literal)| *literal);
+            let first = tail[0].pos.0 as usize;
             for pair in elements.chunks(2) {
-                patterns.push((Some(pair[0].clone()), None));
-                bodies.push(pair[1].clone());
+                patterns.push((Some(pair[0].0.clone()), None));
+                bodies.push(Arm {
+                    text: pair[1].0.clone(),
+                    line: first + pair[1].1 - 1,
+                });
             }
         } else {
             if !tail.len().is_multiple_of(2) {
                 return Err(self.deferrable_err("extra switch pattern with no body"));
             }
             for pair in tail.chunks(2) {
-                bodies.push(self.literal_of(&pair[1], "switch body")?.to_string());
+                bodies.push(Arm {
+                    text: self.literal_of(&pair[1], "switch body")?.to_string(),
+                    line: pair[1].pos.0 as usize,
+                });
                 match pair[0].as_literal() {
                     Some(text) => patterns.push((Some(text.to_string()), None)),
-                    None => patterns.push((None, Some(pair[0].clone()))),
+                    None => {
+                        literal = false;
+                        patterns.push((None, Some(pair[0].clone())));
+                    }
                 }
             }
         }
@@ -316,7 +361,7 @@ impl Compiler {
         let mut clauses = Vec::with_capacity(patterns.len());
         for (k, (text, word)) in patterns.into_iter().enumerate() {
             let mut at = k;
-            while bodies[at] == "-" {
+            while bodies[at].text == "-" {
                 at += 1;
                 if at >= bodies.len() {
                     return Err(self.deferrable_err(format!(
@@ -331,14 +376,25 @@ impl Compiler {
                 body: bodies[at].clone(),
             });
         }
-        Ok(clauses)
+        Ok((clauses, literal))
     }
 
-    fn switch_body(&mut self, text: &str) -> Result<(), CompileError> {
+    fn switch_body(&mut self, clause: &Clause, compiled: bool) -> Result<(), CompileError> {
+        let Arm { text, line } = &clause.body;
+        let (base, abs) = self.emap.body_base(*line, self.scope.is_some());
+        if compiled {
+            self.emap.label = clause.label();
+        } else {
+            self.emap.arm = clause.label();
+        }
         // An arm that is never selected is never parsed by tclsh, so an arm
         // whose text will not parse raises only if it is the arm chosen.
         match crate::parser::parse(text) {
-            Ok(script) => self.nested_value(&script),
+            Ok(mut script) => {
+                script.base = crate::parser::Base(Some(if compiled { base as u32 } else { 0 }));
+                script.abs = crate::parser::Base(Some(abs as u32));
+                self.nested_value(&script)
+            }
             Err(e) => self.emit_body_value(&Body::deferred(text, e.msg)),
         }
     }
@@ -569,7 +625,13 @@ impl Compiler {
                     let vars = self.literal_of(&rest[2], "try handler variable list")?;
                     let vars = list::split(vars).map_err(|e| self.deferrable_err(e))?;
                     let script = self.literal_of(&rest[3], "try handler script")?.to_string();
-                    handlers.push(TryHandler { test, vars, script });
+                    let line = rest[3].pos.0 as usize;
+                    handlers.push(TryHandler {
+                        test,
+                        vars,
+                        script,
+                        line,
+                    });
                     rest = &rest[4..];
                 }
                 "finally" => {
@@ -584,8 +646,11 @@ impl Compiler {
                     }
                     let mut body = self.body_of(&rest[1])?;
                     if let Body::Script(script) = &mut body {
-                        // A container of its own: lines count from it.
-                        script.base = crate::parser::Base(Some(0));
+                        // A container of its own, unless a procedure holds it:
+                        // lines count from it.
+                        if !self.emap.in_proc(self.scope.is_some()) {
+                            script.base = crate::parser::Base(Some(0));
+                        }
                     }
                     finally = Some(body);
                     rest = &[];
@@ -672,6 +737,7 @@ impl Compiler {
         if uncompiled {
             self.emap.pending_try = Some(crate::errinfo::BodyKind::TryFinally);
         }
+        self.emap.label = Some("\"try ... finally\" body line".to_string());
         let ran = self.emit_body(cleanup);
         self.emap.pending_try = None;
         self.catch_depth -= 1;
@@ -708,6 +774,7 @@ impl Compiler {
         if uncompiled {
             self.emap.pending_try = Some(crate::errinfo::BodyKind::TryBody);
         }
+        self.emap.label = Some("\"try\" body line".to_string());
         let compiled = self.emit_body_value(body);
         self.emap.pending_try = None;
         self.catch_depth -= 1;
@@ -735,11 +802,8 @@ impl Compiler {
             let miss = self.emit(Op::JumpIfFalse(usize::MAX), -1);
             self.emit(Op::Pop, -1);
             // A body of `-` is the next handler's (`TryPostBody`).
-            let script = handlers[i..]
-                .iter()
-                .map(|h| h.script.as_str())
-                .find(|s| *s != "-")
-                .unwrap_or_default();
+            let script = handlers[i..].iter().find(|h| h.script != "-").unwrap_or(h);
+            let (script, line) = (script.script.as_str(), script.line);
             let mut vars = h.vars.iter().map(String::as_str);
             let result_var = vars.next();
             let options_var = vars.next();
@@ -753,7 +817,11 @@ impl Compiler {
             self.emit(Op::Pop, -1);
             let body = match crate::parser::parse(script) {
                 Ok(mut script) => {
-                    script.base = crate::parser::Base(Some(0));
+                    let in_proc = self.scope.is_some();
+                    let (base, abs) = self.emap.body_base(line, in_proc);
+                    let base = if self.emap.in_proc(in_proc) { base } else { 0 };
+                    script.base = crate::parser::Base(Some(base as u32));
+                    script.abs = crate::parser::Base(Some(abs as u32));
                     Body::Script(script)
                 }
                 Err(e) => Body::deferred(script, e.msg),
@@ -850,6 +918,8 @@ struct TryHandler {
     vars: Vec<String>,
     /// The handler script, or `-` for "the next handler's".
     script: String,
+    /// The line of the script being lowered the handler's begins on.
+    line: usize,
 }
 
 /// `TclGetCompletionCodeFromObj` (`generic/tclIndexObj.c:1360-1392`): a code

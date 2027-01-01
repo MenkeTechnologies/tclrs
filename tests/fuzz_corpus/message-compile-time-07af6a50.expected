@@ -2,13 +2,13 @@
 # seed: 1   case: 00235   depth: 3   generator: scripts/fuzz/gen.tcl   shrink: 20 -> 3 lines in 3 round(s), 54/400 candidates checked
 # verdict: PASS	failed alike	
 # tclsh: 9.0.4
-# tclrs: tclrs 0.4.1
+# tclrs: tclrs 0.4.13
 # tclsh-status: 1
 # tclsh-stdout: 3\n
 # tclsh-stderr: invalid bareword "end"\n
 # tclrs-status: 1
 # tclrs-stdout: 3\n
-# tclrs-stderr: invalid bareword "end"\nin expression "16 in end";\nshould be "$end" or "{end}" or "end(...)" or ...\n    (file "target/fuzz/work/record/driven.tcl" line 23)\n
+# tclrs-stderr: invalid bareword "end"\nin expression "16 in end";\nshould be "$end" or "{end}" or "end(...)" or ...\n    (parsing expression "16 in end")\n    invoked from within\n"if {(0) / $w13} {foreach {e19 e20} {#} {puts [join {x} {}]; continue}} elseif {16 in end} {puts [string index +5 1]; eval {puts a}}"\n    (file "target/fuzz/work/record/driven.tcl" line 23)\n
 #
 # The case itself is the sibling .tcl file. It is run spliced into
 # scripts/fuzz/drive.tcl, which is what the captured output above is of.

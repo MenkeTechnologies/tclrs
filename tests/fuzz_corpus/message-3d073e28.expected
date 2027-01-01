@@ -2,13 +2,13 @@
 # seed: 1   case: 00315   depth: 3   generator: scripts/fuzz/gen.tcl   shrink: 22 -> 2 lines in 2 round(s), 31/400 candidates checked
 # verdict: PASS	failed alike	
 # tclsh: 9.0.4
-# tclrs: tclrs 0.4.1
+# tclrs: tclrs 0.4.13
 # tclsh-status: 1
 # tclsh-stdout: 
 # tclsh-stderr: cannot use non-numeric string "a" as left operand of "*"\n
 # tclrs-status: 1
 # tclrs-stdout: 
-# tclrs-stderr: cannot use non-numeric string "a" as left operand of "*"\n
+# tclrs-stderr: cannot use non-numeric string "a" as left operand of "*"\n    invoked from within\n"if {"a" * 7} {incr w16 0; set v19 2} else {puts [llength x]}"\n    ("while" body line 1)\n    invoked from within\n"while {$w16 < 1} {incr w16; for {set f17 0} {$f17 < 3} {incr f17} {set v18 {a b c}; if {"a" * 7} {incr w16 0; set v19 2} else {puts [llength x]}; cont..."\n    (file "target/fuzz/work/record/driven.tcl" line 22)\n
 #
 # The case itself is the sibling .tcl file. It is run spliced into
 # scripts/fuzz/drive.tcl, which is what the captured output above is of.

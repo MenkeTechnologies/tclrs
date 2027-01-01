@@ -290,6 +290,7 @@ pub(crate) fn define_op(interp: &Shared, vm: &mut VM) -> Result<(), TclError> {
     };
     let mut sig = parse_signature(&spec).map_err(TclError::plain)?;
     sig.body = Some(body);
+    crate::coro::displace(interp, &crate::cmd_namespace::resolve("::", &name));
     let mut state = interp.lock().expect("interpreter lock");
     let chunk = running_chunk(&state, vm);
     let defined = RuntimeProc {
@@ -371,7 +372,7 @@ pub(crate) fn call_op(interp: &Shared, vm: &mut VM, argc: u8) -> Result<(), TclE
     if defined.is_none() {
         // An object's errors are raised while it runs, so like every other
         // run-time failure they carry no line.
-        if let Some(outcome) = crate::oo::try_dispatch(interp, vm, name, ns.as_deref(), args) {
+        if let Some(outcome) = object_command(interp, vm, name, ns.as_deref(), args) {
             vm.push(outcome?);
             return Ok(());
         }
@@ -412,7 +413,7 @@ pub(crate) fn call_words_sync(
         return Ok(Value::Str(Arc::new(String::new())));
     };
     let name = to_tcl_string(first);
-    if let Some(outcome) = crate::oo::try_dispatch(interp, vm, &name, ns, args) {
+    if let Some(outcome) = object_command(interp, vm, &name, ns, args) {
         return outcome;
     }
     match defined_proc(interp, &name) {
@@ -432,6 +433,44 @@ pub(crate) fn call_words_sync(
             Ok(vm.pop())
         }
     }
+}
+
+/// Resume the coroutine, or run the command of the object system, that `name`
+/// reaches; `None` when it reaches neither.
+fn object_command(
+    interp: &Shared,
+    vm: &mut VM,
+    name: &str,
+    ns: Option<&str>,
+    args: &[Value],
+) -> Option<Result<Value, TclError>> {
+    crate::coro::try_resume(interp, vm, name, ns, args)
+        .or_else(|| crate::oo::try_dispatch(interp, vm, name, ns, args))
+}
+
+/// Evaluate the command `words` spells where `vm`'s running command stands, its
+/// name resolving from the namespace `ns` first.
+pub(crate) fn call_in_place(
+    interp: &Shared,
+    vm: &mut VM,
+    words: &[Value],
+    ns: &str,
+) -> Result<Value, TclError> {
+    let name = to_tcl_string(&words[0]);
+    let scoped = crate::cmd_namespace::resolve(ns, &name);
+    let mut words = words.to_vec();
+    let known = interp
+        .lock()
+        .expect("interpreter lock")
+        .ns
+        .command(&scoped)
+        .is_some();
+    if ns != "::" && (known || defined_proc(interp, &scoped).is_some()) {
+        words[0] = Value::Str(Arc::new(scoped));
+    }
+    let declared = crate::cmd_scope::running_declared(vm);
+    run_words(interp, vm, &words, Some(&declared), false)?;
+    Ok(vm.pop())
 }
 
 /// Call the command `name` with `args`, resolving it in the run-time table and
@@ -564,7 +603,7 @@ fn dispatch(
         // should not pay for it. See `crate::runtime::sync_out`; when nothing
         // is traced each side is one atomic load.
         None => {
-            if let Some(outcome) = crate::oo::try_dispatch(interp, vm, name, None, args) {
+            if let Some(outcome) = object_command(interp, vm, name, None, args) {
                 vm.push(outcome?);
                 return Ok(());
             }
@@ -856,7 +895,7 @@ pub(crate) fn expand_call_op(interp: &Shared, vm: &mut VM, argc: u8) -> Result<(
         });
     }
     if defined.is_none() {
-        if let Some(outcome) = crate::oo::try_dispatch(interp, vm, &name, ns.as_deref(), args) {
+        if let Some(outcome) = object_command(interp, vm, &name, ns.as_deref(), args) {
             vm.push(outcome?);
             return Ok(());
         }
@@ -910,20 +949,36 @@ fn as_script(
     words: &[Value],
     declared: Option<&str>,
 ) -> Result<(), TclError> {
+    run_words(interp, vm, words, declared, true)
+}
+
+/// [`as_script`], where `rebuilt` says the words are those of the command the
+/// running chunk is at, which that chunk logs as it was written.
+fn run_words(
+    interp: &Shared,
+    vm: &mut VM,
+    words: &[Value],
+    declared: Option<&str>,
+    rebuilt: bool,
+) -> Result<(), TclError> {
     let text: Vec<String> = words.iter().map(to_tcl_string).collect();
     let src = list::join(&text);
     // The innermost procedure activation, as `eval` inside a body finds it.
     let up = crate::runtime::levels(vm).first().copied();
+    let run = |interp: &Shared| {
+        crate::runtime::run_source(interp, &src).map_err(|mut e| {
+            if let Some(info) = e.info.as_deref_mut().filter(|_| rebuilt) {
+                info.entries.pop_if(|entry| entry.text == src);
+            }
+            e
+        })
+    };
     if let (Some(declared), Some(up)) = (declared, up) {
-        let value = crate::runtime::in_frame(interp, vm, up, declared, |interp| {
-            crate::runtime::run_source(interp, &src)
-        })?;
+        let value = crate::runtime::in_frame(interp, vm, up, declared, run)?;
         vm.push(value);
         return Ok(());
     }
-    let value = crate::runtime::with_written_back(interp, vm, |interp| {
-        crate::runtime::run_source(interp, &src)
-    })?;
+    let value = crate::runtime::with_written_back(interp, vm, run)?;
     vm.push(value);
     Ok(())
 }
@@ -954,12 +1009,6 @@ impl Compiler {
         if crate::names::is_command(&name) {
             self.note_traced_command(&name);
             self.seen_runtime.insert(name.clone());
-        }
-        if self.coros.contains(&name) {
-            return self.error(format!(
-                "procedure \"{name}\" collides with a coroutine of the same name, which is \
-                 not supported"
-            ));
         }
         let spec = self.literal_of(spec_w, "argument list")?.to_string();
         // Asked for before anything is recorded, so a computed body hands the
@@ -1017,7 +1066,6 @@ impl Compiler {
         let outer_catch = std::mem::replace(&mut self.catch_depth, 0);
         let outer_scope = self.scope.replace(scope_for(&sig));
         let outer_top = std::mem::replace(&mut self.top_level, false);
-        let outer_static = std::mem::replace(&mut self.static_ctx, false);
 
         for slot in (0..slots).rev() {
             self.emit(Op::SetSlot(slot as u16), -1);
@@ -1060,7 +1108,6 @@ impl Compiler {
         // point from. See [`crate::cmd_scope`].
         let body_scope = std::mem::replace(&mut self.scope, outer_scope);
         self.top_level = outer_top;
-        self.static_ctx = outer_static;
         compiled?;
 
         let after = self.b.current_pos();

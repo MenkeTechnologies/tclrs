@@ -426,14 +426,15 @@ impl Compiler {
         let Some(scope) = self.scope.as_ref() else {
             return Vec::new();
         };
-        let mut names: Vec<String> = scope
+        let mut names: Vec<(u16, String)> = scope
             .locals
-            .keys()
-            .filter(|n| !n.starts_with('\u{0}'))
-            .cloned()
+            .iter()
+            .filter(|(name, _)| !name.starts_with('\u{0}'))
+            .map(|(name, slot)| (*slot, name.clone()))
             .collect();
+        // The compiled locals, in the order the body first names them.
         names.sort();
-        names
+        names.into_iter().map(|(_, name)| name).collect()
     }
 
     /// Every name the running body can reach: its locals, plus the ones
@@ -943,6 +944,7 @@ pub(crate) fn call_words(vm: &VM, at: usize) -> Vec<String> {
     // `return_ip` is the op after the call, so a call that is the chunk's last
     // op returns to `ops.len()` itself.
     let mut argc = None;
+    let mut written = None;
     if (1..=vm.chunk.ops.len()).contains(&frame.return_ip) {
         if let Some((text, _, _)) = crate::errinfo::command_at(&vm.chunk, frame.return_ip - 1) {
             if let Some(cmd) = crate::parser::parse(&text)
@@ -958,6 +960,11 @@ pub(crate) fn call_words(vm: &VM, at: usize) -> Vec<String> {
                 if let Some(words) = literal {
                     return lambda_call(words);
                 }
+                written = cmd
+                    .words
+                    .first()
+                    .and_then(|w| w.as_literal())
+                    .map(str::to_string);
                 // Without an expansion the word count is the argument count,
                 // which tells a passed argument from a default the call site
                 // filled in.
@@ -977,8 +984,9 @@ pub(crate) fn call_words(vm: &VM, at: usize) -> Vec<String> {
         .iter()
         .find(|(_, ip)| *ip == entry)
         .and_then(|(idx, _)| vm.chunk.names.get(usize::from(*idx)).cloned())
+        .or_else(|| written.clone())
         .unwrap_or_default();
-    let mut words = vec![name.clone()];
+    let mut words = vec![written.unwrap_or_else(|| name.clone())];
     if let Some(params) = crate::runtime::proc_params(vm, &name) {
         let last = params.params.len().saturating_sub(1);
         for (i, (param, _)) in params.params.iter().enumerate() {

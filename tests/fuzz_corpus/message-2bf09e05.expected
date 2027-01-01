@@ -2,13 +2,13 @@
 # seed: 1   case: 00334   depth: 3   generator: scripts/fuzz/gen.tcl   shrink: 22 -> 2 lines in 2 round(s), 25/400 candidates checked
 # verdict: PASS	failed alike	
 # tclsh: 9.0.4
-# tclrs: tclrs 0.4.1
+# tclrs: tclrs 0.4.13
 # tclsh-status: 1
 # tclsh-stdout: 
 # tclsh-stderr: cannot use non-numeric string "b" as right operand of "%"\n
 # tclrs-status: 1
 # tclrs-stdout: 
-# tclrs-stderr: cannot use non-numeric string "b" as right operand of "%"\n
+# tclrs-stderr: cannot use non-numeric string "b" as right operand of "%"\n    while executing\n"if {4 % "b" - 5} {set w15 0; while {$w15 < 3} {incr w15; switch -- [expr {3 && 10}] {*b {append d3 +5 1.5} default {puts [expr {-1 * 16}]}}}; set v16 ..."\n    (file "target/fuzz/work/record/driven.tcl" line 22)\n
 #
 # The case itself is the sibling .tcl file. It is run spliced into
 # scripts/fuzz/drive.tcl, which is what the captured output above is of.

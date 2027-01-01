@@ -375,14 +375,16 @@ fn run_source(interp: &mut Interp, src: &str, file: Option<&str>) -> ExitCode {
     match interp.eval(src) {
         Ok(_) => ExitCode::SUCCESS,
         Err(e) => {
-            // The reference interpreter follows the message with the stack of
-            // commands that raised it and then the source location. tclrs
-            // resolves command dispatch while compiling, so it has no such
-            // stack to print and does not invent one; the location is printed
-            // when the failure was located, in the same spelling.
-            eprintln!("{}", e.msg);
-            if let (Some(file), Some(line)) = (file, e.line) {
-                eprintln!("    (file \"{file}\" line {line})");
+            // `Tcl_MainEx` prints the `errorInfo` of a script file that failed,
+            // which `Tcl_FSEvalFileEx` ended with the file and the line, and
+            // only the message of a script that was no file.
+            let (info, line) = e.error_info();
+            match (file, line) {
+                (Some(file), Some(line)) => {
+                    eprintln!("{info}\n    (file \"{file}\" line {line})")
+                }
+                (Some(_), None) => eprintln!("{info}"),
+                (None, _) => eprintln!("{}", e.msg),
             }
             ExitCode::FAILURE
         }

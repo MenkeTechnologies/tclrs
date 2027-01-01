@@ -2,13 +2,13 @@
 # seed: 1   case: 00177   depth: 3   generator: scripts/fuzz/gen.tcl   shrink: 21 -> 4 lines in 2 round(s), 50/400 candidates checked
 # verdict: PASS	failed alike	
 # tclsh: 9.0.4
-# tclrs: tclrs 0.4.1
+# tclrs: tclrs 0.4.13
 # tclsh-status: 1
 # tclsh-stdout: x\nx\nx\nx\n
 # tclsh-stderr: expected integer but got "02.5e-352.5e-352.5e-352.5e-35"\n
 # tclrs-status: 1
 # tclrs-stdout: x\nx\nx\nx\n
-# tclrs-stderr: expected integer but got "02.5e-352.5e-352.5e-352.5e-35"\n
+# tclrs-stderr: expected integer but got "02.5e-352.5e-352.5e-352.5e-35"\n    while executing\n"incr f10"\n    ("for" loop-end command)\n    invoked from within\n"for {set f10 0} {$f10 < 1} {incr f10} {set w11 0; while {$w11 < 5} {incr w11; foreach e13 7 {set v14 {}}}; if {!5} {foreach e15 1 {puts [llength $s2];..."\n    (file "target/fuzz/work/record/driven.tcl" line 24)\n
 #
 # The case itself is the sibling .tcl file. It is run spliced into
 # scripts/fuzz/drive.tcl, which is what the captured output above is of.
