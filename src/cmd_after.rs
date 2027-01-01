@@ -134,6 +134,8 @@ struct BackgroundError {
     msg: String,
     info: String,
     code: String,
+    /// The options dictionary a `catch` would have been given.
+    options: String,
     serial: u64,
 }
 
@@ -159,6 +161,8 @@ pub(crate) struct Afters {
     next_id: u64,
     /// Oldest first.
     errors: std::collections::VecDeque<BackgroundError>,
+    /// `interp bgerror`'s command prefix, when a script set one.
+    pub(crate) handler: Option<String>,
     next_serial: u64,
 }
 
@@ -636,30 +640,47 @@ fn run_script(interp: &Shared, vm: &mut VM, script: &str, context: &str) -> bool
                 (msg.clone(), msg)
             }
             _ => {
-                let msg = e.escaped().msg;
+                let msg = e.clone().escaped().msg;
                 (msg.clone(), msg)
             }
         };
+        let info = format!("{info}{context}");
+        let record = e.info.as_deref();
+        let options = e.options_with(Some(&crate::runtime::Trace {
+            stack: record.map_or(String::new(), |r| r.stack(r.entries.len())),
+            info: info.clone(),
+            line: e.error_info().1.unwrap_or(1),
+        }));
         let mut state = state(interp);
         let serial = state.afters.serial();
         state.afters.errors.push_back(BackgroundError {
             msg,
-            info: format!("{info}{context}"),
+            info,
             code,
+            options,
             serial,
         });
     }
     succeeded
 }
 
-/// Hand one background error to the script's `bgerror`, or print it where there
-/// is none (`TclDefaultBgErrorHandlerObjCmd`, `generic/tclEvent.c`).
+/// Hand one background error to the command `interp bgerror` names, else to the
+/// script's `bgerror`, or print it where there is neither
+/// (`TclDefaultBgErrorHandlerObjCmd`, `generic/tclEvent.c`).
 fn report_error(interp: &Shared, vm: &mut VM, error: BackgroundError) {
+    crate::runtime::flush_globals(vm, interp);
+    let handler = state(interp).afters.handler.clone();
+    if let Some(handler) = handler {
+        let words = crate::list::join(&[error.msg, error.options]);
+        if let Some(e) = run_handler(interp, vm, &format!("{handler} {words}")) {
+            eprintln!("error in background error handler:\n{}", e.error_info().0);
+        }
+        return;
+    }
     if crate::procs::defined_proc(interp, "bgerror").is_none() {
         eprintln!("{}", error.info);
         return;
     }
-    crate::runtime::flush_globals(vm, interp);
     {
         let mut state = state(interp);
         for (name, text) in [("errorInfo", &error.info), ("errorCode", &error.code)] {
@@ -668,22 +689,28 @@ fn report_error(interp: &Shared, vm: &mut VM, error: BackgroundError) {
         }
     }
     let call = crate::list::join(&["bgerror", &error.msg]);
-    let outcome = crate::coro::unsuspendable(|| {
-        crate::runtime::run_source_at(interp, &call, crate::levels::Site::root())
-    });
-    crate::runtime::reseed_globals(vm, interp);
-    match outcome {
-        // `break` out of the handler drops the errors still waiting.
-        Err(e) if e.visible_code() == crate::runtime::TCL_BREAK => {
-            state(interp).afters.errors.clear();
-        }
-        Err(e) if e.visible_code() == crate::runtime::TCL_ERROR => eprintln!(
+    if let Some(e) = run_handler(interp, vm, &call) {
+        eprintln!(
             "bgerror failed to handle background error.\n    Original error: {}\n    \
              Error in bgerror: {}",
             error.msg, e.msg
-        ),
-        _ => {}
+        );
     }
+}
+
+/// Run a background error handler at the global level and answer the error it
+/// ends in. A `break` out of it drops the errors still waiting. The caller has
+/// flushed the globals.
+fn run_handler(interp: &Shared, vm: &mut VM, call: &str) -> Option<TclError> {
+    let outcome = crate::coro::unsuspendable(|| {
+        crate::runtime::run_source_at(interp, call, crate::levels::Site::root())
+    });
+    crate::runtime::reseed_globals(vm, interp);
+    let e = outcome.err()?;
+    if e.visible_code() == crate::runtime::TCL_BREAK {
+        state(interp).afters.errors.clear();
+    }
+    (e.visible_code() == crate::runtime::TCL_ERROR).then_some(e)
 }
 
 fn sleep(d: Duration) {

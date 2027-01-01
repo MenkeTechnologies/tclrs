@@ -246,6 +246,7 @@ fn interp_cmd(interp: &Shared, vm: &mut VM, ns: &str, args: &[String]) -> Result
             [path] => Ok(text(if path.is_empty() { "1" } else { "0" })),
             _ => Err(wrong_args("exists ?path?")),
         },
+        "bgerror" => bgerror_cmd(interp, args).map(text),
         "eval" => {
             let [path, script @ ..] = args else {
                 return Err(wrong_args("eval path arg ?arg ...?"));
@@ -264,6 +265,29 @@ fn interp_cmd(interp: &Shared, vm: &mut VM, ns: &str, args: &[String]) -> Result
             "\"interp {sub}\" is not supported yet: there are no child interpreters"
         ))),
     }
+}
+
+/// `interp bgerror path ?cmdPrefix?` (`ChildBgerror`): the command background
+/// errors are handed to.
+fn bgerror_cmd(interp: &Shared, args: &[String]) -> Result<String, TclError> {
+    let (path, prefix) = match args {
+        [path] => (path, None),
+        [path, prefix] => (path, Some(prefix)),
+        _ => return Err(wrong_args("bgerror path ?cmdPrefix?")),
+    };
+    here(path)?;
+    let mut state = lock(interp);
+    if let Some(prefix) = prefix {
+        if !matches!(crate::list::split(prefix), Ok(words) if !words.is_empty()) {
+            return Err(coded(
+                "cmdPrefix must be list of length >= 1".to_string(),
+                "TCL OPERATION INTERP BGERRORFORMAT",
+            ));
+        }
+        state.afters.handler = Some(prefix.clone());
+    }
+    let handler = state.afters.handler.clone();
+    Ok(handler.unwrap_or_else(|| "::tcl::Bgerror".to_string()))
 }
 
 /// `interp alias`, in its three forms.
