@@ -266,10 +266,6 @@ fn constructs_that_cannot_be_resolved_while_compiling_are_refused() {
             "computed",
         ),
         (
-            "namespace eval foo {proc p {} {variable a::b}}",
-            "can't create a local variable with a namespace separator",
-        ),
-        (
             "source -encoding shiftjis x.tcl",
             "only supported for utf-8",
         ),
@@ -287,6 +283,14 @@ fn constructs_that_cannot_be_resolved_while_compiling_are_refused() {
         tclrs::eval("proc p {} {namespace eval foo {set x 1}; info exists x}\nputs [p],$foo::x")
             .expect("a procedure enters a namespace");
     assert_eq!(outcome.output, "0,1\n");
+
+    // So was a qualified `variable`, which tclsh links under its last part.
+    let outcome = tclrs::eval(
+        "namespace eval foo::a {variable b 3}\n\
+         namespace eval foo {proc p {} {variable a::b; incr b}}\nputs [foo::p],$foo::a::b",
+    )
+    .expect("a qualified variable is linked");
+    assert_eq!(outcome.output, "4,4\n");
 }
 
 /// The name grammar is a pure function of the text, so the folded answer and the

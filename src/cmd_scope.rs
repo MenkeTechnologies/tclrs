@@ -498,7 +498,7 @@ impl Compiler {
         // spells, and the slot the descriptor lives in is chosen for it here.
         let mut locals = Vec::new();
         for pair in pairs.chunks(2) {
-            let local = self.var_name_of(&pair[1])?;
+            let local = self.linked_name_of(&pair[1])?;
             if local.contains("::") {
                 // `ObjMakeUpvar` refuses a qualified local name
                 // (`generic/tclVar.c:4544-4558`), because the link would outlive

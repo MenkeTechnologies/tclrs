@@ -939,6 +939,7 @@ impl Compiler {
                 ));
             };
             words.push(literal_word(&resolve(&target, other)));
+            self.linked_name_of(&pair[1])?;
             words.push(pair[1].clone());
         }
         self.ns_runtime(
@@ -1050,14 +1051,23 @@ impl Compiler {
         let here = self.ns.current.clone();
         let mut i = 0;
         while i < args.len() {
-            let name = self.var_name_of(&args[i])?;
-            if name.contains("::") {
-                return self.error(format!(
-                    "bad variable name \"{name}\": can't create a local variable with a \
-                     namespace separator"
-                ));
-            }
-            let fqn = resolve(&here, &name);
+            let spelled = match self.target_of(&args[i])? {
+                crate::assoc::Target::Scalar(name) => name,
+                crate::assoc::Target::Elem { .. } => {
+                    let name = self.literal_of(&args[i], "variable name")?;
+                    return self.error(format!(
+                        "can't define \"{name}\": name refers to an element in an array"
+                    ));
+                }
+            };
+            let fqn = resolve(&here, &spelled);
+            // What a procedure calls the variable is the name's last part.
+            let name = tail(&spelled).to_string();
+            // Outside one there is no such link, and the name is the whole of it.
+            let stored = match self.scope.is_none() && !self.in_frame && spelled.contains("::") {
+                true => fqn.clone(),
+                false => name.clone(),
+            };
             if self.scope.is_some() {
                 self.ns
                     .links
@@ -1074,9 +1084,9 @@ impl Compiler {
             // A value makes this an assignment; the last name may have none, in
             // which case the variable is only declared and stays unset.
             if let Some(value) = args.get(i + 1) {
-                self.scalar_set_guard(&name);
+                self.scalar_set_guard(&stored);
                 self.word(value)?;
-                self.emit_set_var(&name);
+                self.emit_set_var(&stored);
                 i += 2;
             } else {
                 if self.scope.is_none() {
@@ -1163,7 +1173,7 @@ impl Compiler {
     pub(crate) fn ns_global(&mut self, args: &[Word]) -> Result<(), CompileError> {
         if self.in_frame && self.scope.is_none() {
             for w in args {
-                let name = self.var_name_of(w)?;
+                let name = self.linked_name_of(w)?;
                 let fqn = resolve("::", &name);
                 self.bind_in_frame(tail(&name), &fqn);
             }

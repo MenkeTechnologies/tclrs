@@ -998,7 +998,9 @@ fn rebuildable(name: &str) -> bool {
     crate::names::is_command(name) && !matches!(name, "global" | "variable")
 }
 
-fn defers_to_run_time(msg: &str) -> bool {
+/// Whether a refusal is one that a command defined by the time it is reached,
+/// or a script that only reaches it under `catch`, makes no fault of the text.
+fn depends_on_the_run(msg: &str) -> bool {
     msg.starts_with("wrong # args:")
         || msg.starts_with("invalid command name ")
         || msg.starts_with("unknown or ambiguous subcommand ")
@@ -1095,6 +1097,14 @@ pub fn compile_projected(script: &Script) -> Result<fusevm::Chunk, CompileError>
 /// same bytecode a run executes, rather than a second lowering written for it.
 pub fn compile_debug(script: &Script) -> Result<fusevm::Chunk, CompileError> {
     lower(script, true, false, &ArrayNames::new())
+}
+
+/// The commands of a script that compiles which will be refused if they are
+/// reached, for an editor to mark.
+pub(crate) fn refusals(script: &Script) -> Vec<CompileError> {
+    Compiler::run(script, ArrayNames::new(), HashSet::new(), false, false)
+        .map(|compiled| compiled.refusals)
+        .unwrap_or_default()
 }
 
 fn lower(
@@ -1484,19 +1494,14 @@ pub(crate) struct Compiler {
     /// the script runs in: a projected script's own code, outside any `namespace
     /// eval` it holds.
     pub(crate) in_frame: bool,
-    /// Whether the failure now propagating is one the reference interpreter
-    /// only reports when the command runs, set where the failure is *raised*
-    /// rather than guessed from its wording.
-    ///
-    /// The three command-level classes are recognisable by their message
-    /// ([`defers_to_run_time`]), but an expression's are not: `expr` refuses in
-    /// a dozen wordings, and matching a list of prefixes would silently stop
-    /// covering one the day it is reworded. So `expr::parse` and a body's own
-    /// parse mark their failures here instead, and [`Compiler::command`] reads
-    /// the mark. Cleared per command, and re-armed when a failure passes
-    /// through a command that could not absorb it, so an enclosing one still
-    /// can.
+    /// Whether the failure now propagating is one a body may turn into code that
+    /// raises it where the body would have run. Set where such a failure is
+    /// raised, cleared per command, and re-armed when a failure passes through a
+    /// command that could not absorb it, so an enclosing one still can.
     pub(crate) deferrable: bool,
+    /// The commands lowered as code that raises their refusal, whatever the
+    /// script does before it reaches them; see [`refusals`].
+    refusals: Vec<CompileError>,
     /// Which namespace the code being lowered belongs to, and what `variable`
     /// has linked inside a procedure body. See `crate::cmd_namespace`.
     pub(crate) ns: crate::cmd_namespace::NsCtx,
@@ -1597,6 +1602,7 @@ impl Compiler {
             projected,
             subst_depth: 0,
             deferrable: false,
+            refusals: Vec::new(),
             ns,
             slot_names: crate::cmd_scope::SlotNames::default(),
             regions: Vec::new(),
@@ -2551,6 +2557,21 @@ impl Compiler {
         }
     }
 
+    /// The name a command links to a variable elsewhere, which cannot look like
+    /// an element (`TclPtrObjMakeUpvarIdx`).
+    pub(crate) fn linked_name_of(&mut self, word: &Word) -> Result<String, CompileError> {
+        match self.target_of(word)? {
+            Target::Scalar(name) => Ok(name),
+            Target::Elem { .. } => {
+                let name = self.literal_of(word, "variable name")?;
+                self.error(format!(
+                    "bad variable name \"{name}\": can't create a scalar variable that looks \
+                     like an array element"
+                ))
+            }
+        }
+    }
+
     /// The name an array element's variable would be reported under: the whole
     /// spelling the script wrote, `a(i)` and not `a`, which is the name tclsh
     /// quotes in `can't read "a(i)": no such variable`. The index is only known
@@ -2717,20 +2738,24 @@ impl Compiler {
                 self.depth = depth;
                 self.eval_rebuilt(&cmd.words)
             }
-            Err(e) if (defers_to_run_time(&e.msg) || marked) && self.b.current_pos() == mark => {
+            Err(e) if self.b.current_pos() == mark => {
                 self.depth = depth;
-                self.defer(&e.msg, args)
+                self.defer(&e.msg, args)?;
+                if !marked && !depends_on_the_run(&e.msg) {
+                    self.refusals.push(e);
+                }
+                Ok(())
             }
             // The failure is one that belongs at run time, but this command had
             // already emitted for it, so it cannot become code here. Re-arm the
             // mark: an enclosing command that has emitted nothing yet can still
             // absorb it, which is how `if {0} {puts "unterminated}` defers even
             // though the body's parse fails inside `if`'s own handler.
-            Err(e) if marked => {
+            Err(e) => {
                 self.deferrable = true;
                 Err(e)
             }
-            outcome => outcome,
+            Ok(()) => Ok(()),
         }
     }
 

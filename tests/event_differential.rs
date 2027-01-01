@@ -507,7 +507,7 @@ fn unreachable_scopes_are_refused() {
         // (`generic/tclVar.c:4544-4558`): the link would outlive the frame it
         // points into.
         (
-            "proc p {n} {upvar 1 $n ::q}",
+            "proc p {n} {upvar 1 $n ::q}; proc c {} {set x 1; p x}; c",
             "can't create namespace variable that refers to procedure variable",
         ),
         // A lambda that is a value used to stand here, refused because its body

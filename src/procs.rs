@@ -60,6 +60,7 @@ use std::sync::Arc;
 
 use fusevm::{Frame, Op, Value, VM};
 
+use crate::cmd_namespace::{resolve, tail, Link};
 use crate::compiler::{ext, literal_value, CompileError, Compiler, Scope};
 use crate::list;
 use crate::parser::{Script, Word};
@@ -1590,8 +1591,19 @@ impl Compiler {
 
     /// `global ?varname ...?` — no effect outside a procedure body.
     pub(crate) fn cmd_global(&mut self, args: &[Word]) -> Result<(), CompileError> {
+        if self.scope.is_none() {
+            self.push_empty();
+            return Ok(());
+        }
         for w in args {
-            let name = self.var_name_of(w)?;
+            let spelled = self.linked_name_of(w)?;
+            // A qualified name is called by its last part in the body.
+            let name = tail(&spelled).to_string();
+            if name != spelled {
+                let fqn = resolve("::", &spelled);
+                let here = (self.ns.current.clone(), name.clone());
+                self.ns.links.insert(here, Link::Variable(fqn));
+            }
             let Some(scope) = self.scope.as_mut() else {
                 continue;
             };

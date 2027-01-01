@@ -282,7 +282,10 @@ pub fn diagnostics(text: &str) -> Vec<Diagnostic> {
         }
     };
     match crate::compiler::compile(&script) {
-        Ok(_) => Vec::new(),
+        Ok(_) => crate::compiler::refusals(&script)
+            .into_iter()
+            .map(|e| error(index.whole_line(e.line), e.msg))
+            .collect(),
         Err(e) => vec![error(index.whole_line(e.line), e.msg)],
     }
 }
