@@ -196,7 +196,9 @@ impl TclError {
             .filter(|_| direct);
         let rest = usage.and_then(|usage| {
             let mut words = usage.split(' ');
-            (words.next() == prefix.first().map(String::as_str)).then(|| {
+            // A usage message spells a built-in command without the `::`.
+            let command = prefix.first().map(|word| word.trim_start_matches("::"));
+            (words.next().map(|word| word.trim_start_matches("::")) == command).then(|| {
                 words
                     .skip(prefix.len() - 1)
                     .flat_map(|word| [" ", word])

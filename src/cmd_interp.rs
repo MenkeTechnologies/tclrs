@@ -346,7 +346,9 @@ pub(crate) fn try_alias(
             return None;
         }
         let fqn = which_command(&state.ns, ns.unwrap_or("::"), name)?;
-        state.interp_aliases.at(&fqn)?.prefix.clone()
+        // An imported command is the one it was imported from.
+        let origin = state.ns.command(&fqn).map_or(&fqn, |entry| &entry.origin);
+        state.interp_aliases.at(origin)?.prefix.clone()
     };
     let words: Vec<Value> = prefix
         .iter()

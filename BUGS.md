@@ -837,6 +837,9 @@ approximated, and nothing is silently mis-run.
   and resumed from a loop ends the loop; tclsh answers `invoked "break" outside
   of a loop`, as it does not where a procedure created the coroutine.
 - **A coroutine named by the empty string** is refused; tclsh creates it.
+- **The namespace of a renamed procedure.** A procedure `rename` moves to another
+  namespace goes on running in the one it was defined in; in tclsh it runs in the
+  one its new name is in.
 - **The `info` subcommands that name machinery this frontend has none of.**
   `cmdcount` needs a count this frontend does not keep, `cmdtype` a command
   type it does not record, and `info errorstack` naming an interpreter a

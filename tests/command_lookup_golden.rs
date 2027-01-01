@@ -264,6 +264,16 @@ fn pinned() {
                 "set x 1\nnamespace eval n {\n  proc bump {} {uplevel 1 {incr x}}\n  proc named {v} {upvar 1 $v w; incr w 10}\n  proc p {} {global x; bump; named x; return [list $x [info exists ::n::x]]}\n}\nputs [n::p]; puts $x\n",
                 "12 0\n12\n",
             ),
+            ok(
+                "alias_of_a_lambda",
+                "interp alias {} foo {} ::apply [list x {set x 1}]\nputs [foo 9]; puts [catch {foo a b} m]:$m; puts [catch foo m]:$m\n",
+                "1\n1:wrong # args: should be \"foo x\"\n1:wrong # args: should be \"foo x\"\n",
+            ),
+            ok(
+                "alias_imported",
+                "namespace eval a {namespace export al; interp alias {} ::a::al {} list q}\nnamespace eval b {namespace import ::a::al; puts [al 1]; set c al; puts [$c 2]; proc p {} {al 3}; puts [p]}\n",
+                "q 1\nq 2\nq 3\n",
+            ),
         ],
     );
 }
