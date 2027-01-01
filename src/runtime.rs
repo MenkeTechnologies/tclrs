@@ -2941,9 +2941,31 @@ fn info_names_op(interp: &Shared, vm: &mut VM, which: u8) -> Result<(), TclError
         // evaluation left, and the running chunk's slot vector, which holds what
         // this one has assigned and not yet written back.
         _ => {
+            let state = interp.lock().expect("interpreter lock");
+            let bound: Option<Vec<String>> = state
+                .frame_declared()
+                .map(|bound| bound.keys().cloned().collect());
+            let ns = match filter.as_deref() {
+                Some(p) if p.contains("::") => {
+                    crate::cmd_namespace::parent_of(&crate::cmd_namespace::resolve(&here, p))
+                }
+                _ => here.clone(),
+            };
+            let declared: Vec<String> = state.ns.declared_in(&ns).map(str::to_string).collect();
+            drop(state);
             let mut names = visible_names_of(interp, vm);
-            if let Some(bound) = interp.lock().expect("interpreter lock").frame_declared() {
-                names.extend(bound.keys().cloned());
+            names.extend(bound.iter().flatten().cloned());
+            // Outside a frame a bare pattern lists the variables of the
+            // namespace the command is in (`TclInfoVarsCmd`).
+            let bare = !filter.as_deref().is_some_and(|p| p.contains("::"));
+            if !bare || bound.is_none() {
+                names.extend(declared);
+            }
+            if bare && bound.is_none() {
+                names.retain(|name| crate::cmd_namespace::parent_of(&absolute(name)) == ns);
+                for name in &mut names {
+                    *name = crate::cmd_namespace::tail(name).to_string();
+                }
             }
             names
         }
@@ -2959,7 +2981,7 @@ fn info_names_op(interp: &Shared, vm: &mut VM, which: u8) -> Result<(), TclError
             // `TclGetNamespaceForQualName` splits the pattern: the namespace is
             // named exactly and only the tail is a pattern, so `::a::*` lists
             // the commands of `::a` and not those of `::a::b`.
-            let p = absolute(p);
+            let p = crate::cmd_namespace::resolve(&here, p);
             let ns = match crate::cmd_namespace::qualifiers(&p) {
                 "" => "::".to_string(),
                 q => q.to_string(),

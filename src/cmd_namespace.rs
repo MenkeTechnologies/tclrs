@@ -413,6 +413,30 @@ pub struct Registry {
     paths: BTreeMap<String, Vec<String>>,
     /// `namespace unknown`: the command prefixes set, by namespace.
     unknown: BTreeMap<String, String>,
+    /// The variables `variable` declared in a namespace, fully qualified, which
+    /// `info vars` lists whether or not they are set.
+    declared: BTreeSet<String>,
+}
+
+/// `Tcl_DeleteNamespace`: take `fqn` away with its variables, its commands and
+/// the namespaces below it, leaving the callbacks of their traces queued.
+fn delete_namespace(state: &mut crate::runtime::State, fqn: &str) {
+    for command in state.ns.forget_namespace(fqn) {
+        state.commands.remove(store_key(&command));
+        crate::cmd_trace::queue_command_events(&mut state.traces, &command, "", "delete");
+    }
+    state.interp_aliases.keep_commands_of(&state.ns);
+    let prefix = format!("{}::", store_key(fqn));
+    let doomed: Vec<String> = state
+        .globals
+        .keys()
+        .filter(|name| name.starts_with(&prefix))
+        .cloned()
+        .collect();
+    for name in doomed {
+        state.globals.remove(&name);
+        crate::cmd_trace::queue_unset_events(&mut state.traces, &name);
+    }
 }
 
 /// The handler the global namespace has until a script sets another.
@@ -526,6 +550,14 @@ impl Registry {
         self.gone.contains(fqn)
     }
 
+    /// The variables `variable` declared in the namespace `ns`, by variable key.
+    pub(crate) fn declared_in<'a>(&'a self, ns: &'a str) -> impl Iterator<Item = &'a str> {
+        self.declared
+            .iter()
+            .filter(move |name| parent_of(name) == ns)
+            .map(|name| store_key(name))
+    }
+
     pub fn command(&self, fqn: &str) -> Option<&Entry> {
         self.commands.get(fqn)
     }
@@ -540,24 +572,29 @@ impl Registry {
     }
 
     /// Take a namespace away with everything in it, as `namespace delete`
-    /// does to the registry.
-    pub(crate) fn forget_namespace(&mut self, fqn: &str) {
+    /// does to the registry, and answer the commands that went with it: its own, and the
+    /// imports of them.
+    pub(crate) fn forget_namespace(&mut self, fqn: &str) -> Vec<String> {
         let prefix = format!("{}::", fqn.trim_end_matches(':'));
         self.namespaces
             .retain(|ns| ns != fqn && !ns.starts_with(&prefix));
         let doomed: Vec<String> = self
             .commands
-            .keys()
-            .filter(|c| c.starts_with(&prefix))
-            .cloned()
+            .iter()
+            .filter(|(name, entry)| name.starts_with(&prefix) || entry.origin.starts_with(&prefix))
+            .map(|(name, _)| name.clone())
             .collect();
-        for c in doomed {
-            self.commands.remove(&c);
-            self.gone.insert(c);
+        for c in &doomed {
+            self.commands.remove(c);
+            self.builtin_aliases.remove(c);
+            self.gone.insert(c.clone());
         }
-        self.exports.remove(fqn);
-        self.ensembles.retain(|_, e| e.ns != fqn);
-        self.unlink(|ns| ns == fqn || ns.starts_with(&prefix));
+        let gone = |ns: &str| ns == fqn || ns.starts_with(&prefix);
+        self.exports.retain(|ns, _| !gone(ns));
+        self.ensembles.retain(|_, e| !gone(&e.ns));
+        self.declared.retain(|name| !name.starts_with(&prefix));
+        self.unlink(gone);
+        doomed
     }
 
     /// Whether a command is called `fqn`, a built-in one included.
@@ -756,6 +793,9 @@ impl Compiler {
             "parent" => self.ns_runtime(sub, rest, 0..=1, "namespace parent ?name?"),
             "children" => self.ns_runtime(sub, rest, 0..=2, "namespace children ?name? ?pattern?"),
             "delete" => {
+                for w in rest {
+                    self.note_deleted_namespace(w);
+                }
                 self.ns_runtime(sub, rest, 0..=usize::MAX, "namespace delete ?name name...?")
             }
             "export" => {
@@ -930,32 +970,23 @@ impl Compiler {
         if body.is_empty() {
             return self.error("wrong # args: should be \"namespace eval name arg ?arg...?\"");
         }
-        // Outside a procedure a computed name or body is a computed word like
-        // any other: the whole command runs as the list its words make, and
-        // there every word is written out (`Compiler::eval_rebuilt`). Inside
-        // one the nested script would run against the frame's projection,
-        // which is not where a namespace's variables live, so it stays refused.
-        if self.scope.is_none() {
-            self.literal_of(name_w, "\"namespace eval\" name")?;
-            for w in body {
-                self.literal_of(w, "\"namespace eval\" body")?;
-            }
-        }
-        let Some(name) = name_w.as_literal() else {
-            return Err(refuse_dynamic(self, "a computed \"namespace eval\" name"));
-        };
-        if self.scope.is_some() {
-            // Inside a procedure body an unqualified name is a frame slot, and
-            // the body of a `namespace eval` would keep taking slots — so
-            // `namespace eval foo {set x 1}` would set a local rather than
-            // `::foo::x`. Measured against tclsh: it sets `::foo::x`. Refused
-            // rather than answered with the wrong variable.
-            return self.error(
-                "\"namespace eval\" inside a procedure is not supported yet: an unqualified \
-                 name in its body would take a frame slot rather than the namespace's variable",
+        // In a procedure body an unqualified name is a frame slot, and in the
+        // script it is the namespace's variable: the script is a run of its own.
+        if self.scope.is_some() || self.in_frame {
+            return self.ns_runtime(
+                "\u{0}eval",
+                rest,
+                2..=usize::MAX,
+                "namespace eval name arg ?arg...?",
             );
         }
-        let target = resolve(&self.ns.current, name);
+        // A computed name or body is a computed word like any other: the whole
+        // command runs as the list its words make, and there every word is
+        // written out (`Compiler::eval_rebuilt`).
+        let name = self
+            .literal_of(name_w, "\"namespace eval\" name")?
+            .to_string();
+        let target = resolve(&self.ns.current, &name);
 
         // Several arguments are concatenated with a space and the result is the
         // script, which is what tclsh does (`NamespaceEvalCmd` calls
@@ -963,13 +994,10 @@ impl Compiler {
         // name does.
         let mut text = String::new();
         for (i, w) in body.iter().enumerate() {
-            let Some(piece) = w.as_literal() else {
-                return Err(refuse_dynamic(self, "a computed \"namespace eval\" body"));
-            };
             if i > 0 {
                 text.push(' ');
             }
-            text.push_str(piece);
+            text.push_str(self.literal_of(w, "\"namespace eval\" body")?);
         }
         let mut script = crate::parser::parse(&text).map_err(|e| self.deferrable_err(e.msg))?;
         // The body is a container of its own: its lines count from it.
@@ -1051,6 +1079,13 @@ impl Compiler {
                 self.emit_set_var(&name);
                 i += 2;
             } else {
+                if self.scope.is_none() {
+                    self.push_str("\u{0}variable");
+                    self.push_str(&here);
+                    self.push_str(&fqn);
+                    self.emit(Op::Extended(ext::NS, 3), -2);
+                    self.emit(Op::Pop, -1);
+                }
                 i += 1;
             }
         }
@@ -1258,6 +1293,9 @@ impl Compiler {
                     self.ns.imports.insert(to, from);
                 }
             }
+        } else {
+            // A computed name may be any procedure's.
+            self.seen_runtime.extend(self.procs.keys().cloned());
         }
         self.ns_runtime(
             "\u{0}rename",
@@ -1265,6 +1303,19 @@ impl Compiler {
             2..=2,
             "rename oldName newName",
         )
+    }
+
+    /// A `namespace delete` of `name` was written: whether a call to one of the
+    /// procedures it may take away finds it is a fact about the running script.
+    fn note_deleted_namespace(&mut self, name: &Word) {
+        let prefix = name
+            .as_literal()
+            .map(|name| format!("{}::", store_key(&resolve(&self.ns.current, name))));
+        let doomed = self.procs.keys().filter(|key| match &prefix {
+            Some(prefix) => key.starts_with(prefix),
+            None => key.contains("::"),
+        });
+        self.seen_runtime.extend(doomed.cloned());
     }
 
     /// Record `namespace export`'s patterns for the namespace being compiled.
@@ -1654,6 +1705,11 @@ pub(crate) fn extension(
             return Ok(());
         }
     }
+    if sub == "\u{0}eval" {
+        let value = eval_in(interp, vm, &resolve(&here, &args[0]), &args[1..])?;
+        vm.push(value);
+        return Ok(());
+    }
     // The running chunk's variables live in its slot vector until it ends, so a
     // query that reads or writes one — `namespace which -variable`, and the
     // nested script `namespace inscope` runs — has to see them written back
@@ -1661,11 +1717,64 @@ pub(crate) fn extension(
     // makes, and it is why this goes through the interpreter rather than the VM.
     let result =
         crate::runtime::with_written_back(interp, vm, |interp| run(interp, &sub, &here, &args))?;
+    if sub == "\u{0}rename" {
+        rehome(interp, vm, &here, &args)?;
+    }
     // A `rename` or a delete leaves the callbacks of the traces on the command
     // here, to run now that the registry is free.
     crate::cmd_trace::run_events(interp, vm)?;
     crate::coro::reap(interp);
     vm.push(Value::Str(std::sync::Arc::new(result)));
+    Ok(())
+}
+
+/// `NamespaceEvalCmd`: run the script `words` make in the namespace `ns`,
+/// created if need be, in a call frame of its own.
+fn eval_in(
+    interp: &crate::runtime::Shared,
+    vm: &mut fusevm::VM,
+    ns: &str,
+    words: &[String],
+) -> Result<fusevm::Value, TclError> {
+    interp.lock().expect("interpreter lock").ns.ensure(ns);
+    let script = match words {
+        [script] => script.clone(),
+        _ => crate::cmd_list::concat(words),
+    };
+    let site = crate::levels::Site {
+        level: crate::runtime::current_level(vm) + 1,
+        ns: ns.to_string(),
+        ..crate::levels::Site::root()
+    };
+    crate::runtime::with_written_back(interp, vm, |interp| {
+        crate::runtime::run_source_at(interp, &script, site)
+    })
+    .map_err(|e| e.labelled(|line| format!("(in namespace eval \"{ns}\" script line {line})")))
+}
+
+/// A procedure `rename` moved to another namespace runs in that one from then on
+/// (`TclRenameCommand` sets `procPtr->cmdPtr->nsPtr`). Its body was compiled for
+/// the one it came from, so it is defined again under its new name.
+fn rehome(
+    interp: &crate::runtime::Shared,
+    vm: &mut fusevm::VM,
+    here: &str,
+    args: &[String],
+) -> Result<(), TclError> {
+    let new = resolve(here, &args[1]);
+    let old = resolve(here, &args[0]);
+    if parent_of(&old) == parent_of(&new) {
+        return Ok(());
+    }
+    let Some(proc) = crate::procs::defined_proc(interp, &new) else {
+        return Ok(());
+    };
+    let Some(source) = proc.source(&new) else {
+        return Ok(());
+    };
+    crate::runtime::with_written_back(interp, vm, |interp| {
+        crate::runtime::run_source_at(interp, &source, crate::levels::Site::root())
+    })?;
     Ok(())
 }
 
@@ -1880,10 +1989,26 @@ fn run(
         state.ns.define(&name);
         return Ok(String::new());
     }
+    if sub == "delete" {
+        for name in args {
+            let fqn = resolve(here, name);
+            if !state.ns.exists(&fqn) {
+                return Err(TclError::plain(format!(
+                    "unknown namespace \"{name}\" in namespace delete command"
+                )));
+            }
+            delete_namespace(&mut state, &fqn);
+        }
+        return Ok(String::new());
+    }
     let reg = &mut state.ns;
     match sub {
         "\u{0}create" => {
             reg.ensure(&args[0]);
+            Ok(String::new())
+        }
+        "\u{0}variable" => {
+            reg.declared.insert(args[0].clone());
             Ok(String::new())
         }
         "qualifiers" => Ok(qualifiers(&args[0]).to_string()),
@@ -1934,35 +2059,6 @@ fn run(
                 .cloned()
                 .collect();
             Ok(crate::list::join(&kids))
-        }
-        "delete" => {
-            for name in args {
-                let fqn = resolve(here, name);
-                if !reg.exists(&fqn) {
-                    return Err(TclError::plain(format!(
-                        "unknown namespace \"{name}\" in namespace delete command"
-                    )));
-                }
-                let prefix = format!("{}::", fqn.trim_end_matches(':'));
-                reg.namespaces
-                    .retain(|ns| *ns != fqn && !ns.starts_with(&prefix));
-                let doomed: Vec<String> = reg
-                    .commands
-                    .keys()
-                    .filter(|c| parent_of(c) == fqn || c.starts_with(&prefix))
-                    .cloned()
-                    .collect();
-                for c in doomed {
-                    reg.commands.remove(&c);
-                    reg.gone.insert(c);
-                }
-                reg.exports.remove(&fqn);
-                reg.ensembles.retain(|_, e| e.ns != fqn);
-                reg.unlink(|ns| ns == fqn || ns.starts_with(&prefix));
-            }
-            let state = &mut *state;
-            state.interp_aliases.keep_commands_of(&state.ns);
-            Ok(String::new())
         }
         "code" => {
             // `namespace code script` is the script wrapped so that evaluating

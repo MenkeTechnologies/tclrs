@@ -154,7 +154,12 @@ approximated, and nothing is silently mis-run.
   `namespace tail` are ports of `NamespaceQualifiersCmd` and `NamespaceTailCmd`
   and are folded when their argument is written out. The queries — `exists`,
   `children`, `which`, `origin`, `parent` — read a registry the interpreter
-  holds and the compiled code fills in as it runs. 55 programs are compared
+  holds and the compiled code fills in as it runs. Inside a procedure the body of
+  a `namespace eval` is a script of its own, run one level in, and a name or body
+  may be computed there and at top level alike. `namespace delete` takes the
+  namespace's commands, the commands imported from it, its variables and their
+  `unset` traces. A procedure `rename` moves to another namespace is compiled
+  again there. The programs are compared
   against tclsh byte for byte in `tests/namespace_differential.rs`.
 - **`source` and `tcl_findLibrary`.** `source` reads a file and evaluates it
   against the interpreter that asked for it, through the same chunk cache every
@@ -815,13 +820,12 @@ approximated, and nothing is silently mis-run.
   `alias`, `aliases`, `eval`, `exists`, `issafe`, `children` and `hidden` by the
   path `{}`. `interp create`, and every subcommand that needs a child, is
   `"interp create" is not supported yet` when it runs.
-- **A computed `namespace eval` name or body inside a procedure.** At a
-  script's top level the command runs as the list its words make, where every
-  word is written out. Inside a procedure that list would run against the
-  frame's projection, which is not where a namespace's variables live, so it is
-  refused. A computed `namespace import` pattern is refused everywhere: the
-  imported name decides which procedure a call reaches, and that is decided
-  while compiling.
+- **A computed `namespace import` pattern.** The imported name decides which
+  procedure a call reaches, and that is decided while compiling.
+- **The level of a `namespace eval` written at a script's top level.** Its body
+  is compiled into the script, so `info level` in it is 0 and `uplevel 1` is `bad
+  level "1"`; in tclsh the body has a frame of its own, as it has here inside a
+  procedure.
 - **Ensembles with `-parameters` or `-unknown`.** A call through an ensemble
   command is dispatched when it runs (`ensemble_call` in `src/cmd_namespace.rs`,
   a port of `TclEnsembleImplementationCmd`): the table is `-subcommands`, the
@@ -833,13 +837,7 @@ approximated, and nothing is silently mis-run.
   `-unknown` is refused when called. The ensemble command is looked up from the
   global namespace, so one created inside a namespace under a relative
   `-command` name is reached by its qualified name.
-- **A `return -code break` out of a coroutine created at a script's top level**
-  and resumed from a loop ends the loop; tclsh answers `invoked "break" outside
-  of a loop`, as it does not where a procedure created the coroutine.
 - **A coroutine named by the empty string** is refused; tclsh creates it.
-- **The namespace of a renamed procedure.** A procedure `rename` moves to another
-  namespace goes on running in the one it was defined in; in tclsh it runs in the
-  one its new name is in.
 - **The `info` subcommands that name machinery this frontend has none of.**
   `cmdcount` needs a count this frontend does not keep, `cmdtype` a command
   type it does not record, and `info errorstack` naming an interpreter a

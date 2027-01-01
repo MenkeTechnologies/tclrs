@@ -254,8 +254,7 @@ fn namespaces_match_tclsh() {
 fn constructs_that_cannot_be_resolved_while_compiling_are_refused() {
     for (src, expected) in [
         // A computed `namespace eval` name or body at a script's top level
-        // runs the command as a list, and is compared in `PROGRAMS`. Inside a
-        // procedure it is still refused, by the entry at the bottom.
+        // runs the command as a list, and is compared in `PROGRAMS`.
         // `namespace upvar` with its names written out is lowered as `upvar #0`
         // and compared in `PROGRAMS`; a computed namespace is still refused.
         (
@@ -274,19 +273,6 @@ fn constructs_that_cannot_be_resolved_while_compiling_are_refused() {
             "source -encoding shiftjis x.tcl",
             "only supported for utf-8",
         ),
-        // Inside a procedure body an unqualified name is a frame slot, so the
-        // body of a `namespace eval` would set a local rather than the
-        // namespace's variable. Measured against tclsh, which sets `::foo::x`.
-        //
-        // The definition alone used to be enough to fail. It is a *deferred*
-        // refusal now — tclsh compiles a procedure's body when the procedure is
-        // first called, so `proc p {} {<refused>}` never called runs to
-        // completion there — so the call is what reaches it, and the entry says
-        // so by calling.
-        (
-            "proc p {} {namespace eval foo {set x 1}}\np",
-            "\"namespace eval\" inside a procedure is not supported yet",
-        ),
     ] {
         let err = tclrs::eval(src).expect_err(&format!("{src:?} should fail"));
         assert!(
@@ -294,6 +280,13 @@ fn constructs_that_cannot_be_resolved_while_compiling_are_refused() {
             "{src:?}: expected an error mentioning {expected:?}, got {err:?}"
         );
     }
+
+    // A `namespace eval` inside a procedure was refused here until it ran in the
+    // namespace: tclsh sets `::foo::x` and leaves the procedure without an `x`.
+    let outcome =
+        tclrs::eval("proc p {} {namespace eval foo {set x 1}; info exists x}\nputs [p],$foo::x")
+            .expect("a procedure enters a namespace");
+    assert_eq!(outcome.output, "0,1\n");
 }
 
 /// The name grammar is a pure function of the text, so the folded answer and the

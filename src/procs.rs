@@ -241,6 +241,24 @@ pub(crate) struct RuntimeProc {
     sig: Signature,
 }
 
+impl RuntimeProc {
+    /// The `proc` command that defines this procedure as `name`; `None` when its
+    /// body's text was not kept.
+    pub(crate) fn source(&self, name: &str) -> Option<String> {
+        let params: Vec<String> = self
+            .sig
+            .params
+            .iter()
+            .map(|p| match &p.default {
+                Some(default) => list::join(&[&p.name, default]),
+                None => list::join(&[&p.name]),
+            })
+            .collect();
+        let body = self.sig.body.as_deref()?;
+        Some(list::join(&["proc", name, &list::join(&params), body]))
+    }
+}
+
 pub(crate) type ChunkKey = (u64, usize);
 
 pub(crate) fn chunk_key(chunk: &fusevm::Chunk) -> ChunkKey {

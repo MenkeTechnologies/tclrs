@@ -494,6 +494,23 @@ pub(crate) fn queue_command_events(traces: &mut Traces, old: &str, new: &str, op
     }
 }
 
+/// The variable `name` went with its namespace: leave the callbacks of its
+/// `unset` traces, and take its traces away.
+pub(crate) fn queue_unset_events(traces: &mut Traces, name: &str) {
+    let (gone, kept) = std::mem::take(&mut traces.vars)
+        .into_iter()
+        .partition::<Vec<_>, _>(|t| t.name == name);
+    traces.vars = kept;
+    for t in gone.into_iter().rev() {
+        if t.ops.iter().any(|op| op == "unset") {
+            traces.events.push(Event {
+                script: t.script,
+                args: vec![qualified(name), String::new(), "unset".to_string()],
+            });
+        }
+    }
+}
+
 /// The callbacks of the execution traces on `name` for `op`, newest first.
 pub(crate) fn execution_scripts(interp: &Shared, name: &str, op: &str) -> Vec<String> {
     let state = interp.lock().expect("interpreter lock");

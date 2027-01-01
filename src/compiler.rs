@@ -2131,7 +2131,9 @@ impl Compiler {
                 // unset read is refused under the name the script wrote — the
                 // alias — not the target's: `can't read "z"` after `upvar #0 q z`.
                 // A name written with its leading `::` is refused with it.
-                if self.is_upvar_alias(name) || name.starts_with("::") {
+                // So is a bare name, which the table keeps under its namespace.
+                let qualified = !self.ns.at_global() && !name.starts_with('\u{0}');
+                if self.is_upvar_alias(name) || name.starts_with("::") || qualified {
                     self.slot_reads
                         .push((self.b.current_pos(), name.to_string()));
                 }

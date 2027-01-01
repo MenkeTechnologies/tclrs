@@ -442,22 +442,19 @@ fn a_yield_inside_a_nested_script_resumes_into_it() {
 /// The `upvar` entry that replaced them — a name the target procedure never
 /// wrote, which had no frame slot to be the address of — has since gone the same
 /// way: a frame grows a slot for such a name when a script asks for one, and the
-/// programs above compare the result against tclsh.
+/// programs above compare the result against tclsh. So has the lambda's, which was a
+/// `namespace eval` in a procedure body.
 #[test]
 fn what_the_frame_commands_do_not_do_yet() {
-    // A lambda's body is a procedure body, so what a body refuses it refuses.
+    // A lambda's body is a procedure body, and does what one does.
     // `upvar 1 x y` stood here while `upvar` was absent; from a lambda, level 1
     // is the chunk the synthesised procedure was called from and that level is
-    // name-addressed, so `upvar` reaches it. What a lambda body refuses is what
-    // any body refuses — here, a `namespace eval` whose unqualified names would
-    // become frame slots.
-    let src = "puts [apply {{} {namespace eval foo {set x 1}}}]";
-    let expected = "\"namespace eval\" inside a procedure is not supported yet";
-    let err = tclrs::eval(src).expect_err(&format!("{src:?} should fail"));
-    assert!(
-        err.contains(expected),
-        "{src:?}: expected an error mentioning {expected:?}, got {err:?}"
-    );
+    // name-addressed, so `upvar` reaches it.
+    // A `namespace eval` in one sets the namespace's variable, as it does in any
+    // body. The value is tclsh 9.0.4's.
+    let outcome = tclrs::eval("puts [apply {{} {namespace eval foo {set x 1}}}],$foo::x")
+        .expect("a lambda enters a namespace");
+    assert_eq!(outcome.output, "1,1\n");
 
     // A `break` in a dynamically evaluated script carries its code out to the
     // level the script ran in, which is what a `catch` around it reports and
